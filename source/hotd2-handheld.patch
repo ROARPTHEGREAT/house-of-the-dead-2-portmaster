@@ -1,0 +1,3902 @@
+diff --git a/build.py b/build.py
+new file mode 100644
+index 0000000..92f95d2
+--- /dev/null
++++ b/build.py
+@@ -0,0 +1,49 @@
++#!/usr/bin/env python3
++"""Builds the handheld port with zig only.  build.py <zig> <sdl2 include dir> arm64|win [sdl2 lib dir]"""
++import concurrent.futures as cf, os, re, subprocess, sys
++zig, sdl, target = sys.argv[1:4]
++root = os.path.dirname(os.path.abspath(__file__)); os.chdir(root)
++arm = target == 'arm64'
++triple = 'aarch64-linux-gnu.2.30' if arm else 'x86_64-windows-gnu'
++out = 'build-' + target; os.makedirs(out, exist_ok=True)
++P = 'src/port/'
++src = ['src/game/' + f for f in sorted(os.listdir('src/game')) if f.endswith('.cpp')]
++for d in ('assets', 'play', 'scene'): src += [P + d + '/' + f for f in sorted(os.listdir(P + d)) if f.endswith('.cpp') and f != 'score_submission_queue.cpp']
++src += [P + f for f in '''input/aim_map.cpp input/aim_calibration.cpp input/lightguns.cpp input/pointer_guns.cpp input/touch_guns.cpp
++ input/wii_remote.cpp input/gamepad_guns.cpp input/gamepad_settings.cpp input/native_gun_feedback.cpp input/sinden_feedback.cpp
++ input/feedback_settings.cpp render/png_read.cpp render/asset_store.cpp render/model_renderer.cpp render/naomi_flash_sort.cpp
++ render/render_pose.cpp render/front_screens.cpp render/ui_font.cpp render/gles_device.cpp audio/sdl2_audio_backend.cpp
++ platform/platform_sdl2.cpp net/netplay.cpp net/leaderboard.cpp update/update_offline.cpp tools/play.cpp'''.split()]
++if arm: src += [P + 'platform/case_fopen.cpp', P + 'platform/libc_memory.cpp']
++if not arm: src.append(P + 'render/d3d11_device.cpp')
++# -ffp-contract=off + signed char: the simulation is compared exactly with the x86 original.
++cxx = [zig, 'c++', '-target', triple, '-std=c++20', '-O2', '-fno-sanitize=all', '-ffp-contract=off', '-fsigned-char', '-fno-strict-aliasing',
++       '-DHOTD2_HANDHELD', '-w', '-Isrc', '-Isrc/port', '-I' + sdl] + (['-mcpu=cortex_a53'] if arm else ['-DHOTD2_REFERENCE_D3D11', '-DNOMINMAX', '-DWIN32_LEAN_AND_MEAN', '-DSDL_MAIN_HANDLED', '-include', 'src/port/platform/pc_test_compat.h'])
++def stale(o, d):
++    try: t = os.path.getmtime(o); deps = open(d).read()
++    except OSError: return True
++    deps = re.sub(r'\\\r?\n', ' ', deps).split(': ', 1)[-1].replace('\\ ', '\0').split()
++    return any(not os.path.exists(x.replace('\0', ' ')) or os.path.getmtime(x.replace('\0', ' ')) > t for x in deps)
++def cc(s):
++    o = out + '/' + s.replace('/', '_') + '.o'; d = o + '.d'
++    if not stale(o, d): return o, 0, ''
++    r = subprocess.run(cxx + ['-MMD', '-MF', d, '-c', s, '-o', o], capture_output=True, text=True, errors='replace')
++    return o, r.returncode, r.stderr
++bad = 0; objs = []
++with cf.ThreadPoolExecutor(max(1, (os.cpu_count() or 4) - 2)) as ex:
++    for s, (o, rc, err) in zip(src, ex.map(cc, src)):
++        objs.append(o)
++        if rc: bad += 1; print('FAILED', s, '\n'.join([l for l in err.splitlines() if 'error' in l][:12]) or err[:800])
++if bad: sys.exit('%d files failed' % bad)
++if arm:
++    # Link against a stub: the device's own SDL2 (with the vendor's video driver) is used at run time.
++    names = sorted(set(re.findall(r'\bSDL_[A-Z][A-Za-z0-9_]*(?=\()', ''.join(open(P + f).read() for f in
++        ('render/gles_device.cpp', 'audio/sdl2_audio_backend.cpp', 'platform/platform_sdl2.cpp')))))
++    open(out + '/stub.c', 'w').write(''.join('void %s(void){}\n' % n for n in names))
++    subprocess.check_call([zig, 'cc', '-target', triple, '-shared', '-Wl,-soname,libSDL2-2.0.so.0', '-o', out + '/libSDL2.so', out + '/stub.c'])
++    link = [out + '/libSDL2.so', '-lpthread', '-ldl', '-lm', '-s']; exe = out + '/hotd2'
++else:
++    link = [sys.argv[4] + '/libSDL2.dll.a', '-lws2_32', '-ld3d11', '-ldxgi', '-ld3dcompiler_47', '-ldxguid', '-luuid', '-lole32']; exe = out + '/hotd2.exe'
++open(out + '/objs.rsp', 'w').write('\n'.join(objs))
++subprocess.check_call([zig, 'c++', '-target', triple, '@' + out + '/objs.rsp'] + link + ['-o', exe])
++print('built', exe, os.path.getsize(exe))
+diff --git a/src/game/exe_image.cpp b/src/game/exe_image.cpp
+index 9283670..7838364 100644
+--- a/src/game/exe_image.cpp
++++ b/src/game/exe_image.cpp
+@@ -15,7 +15,10 @@ constexpr uint32_t kCountTable = 0x0055C0A8;  // s16 count per file
+ bool ExeImage::Load(const std::string& path) {
+     std::ifstream f(path, std::ios::binary);
+     if (!f) return false;
+-    file_.assign(std::istreambuf_iterator<char>(f), {});
++    f.seekg(0, std::ios::end);
++    file_.resize(static_cast<size_t>(std::max<std::streamoff>(0, f.tellg())));
++    f.seekg(0);
++    f.read(reinterpret_cast<char*>(file_.data()), static_cast<std::streamsize>(file_.size()));
+     if (file_.size() < 0x200) return false;
+     uint32_t peOff;
+     memcpy(&peOff, &file_[0x3C], 4);
+@@ -33,38 +36,18 @@ bool ExeImage::Load(const std::string& path) {
+         memcpy(&x.rawSize, s + 16, 4);
+         memcpy(&x.rawOffset, s + 20, 4);
+         x.va += imageBase_;
+-        sections_.push_back(x);
++        // Map each section once (bytes past the raw data read as zero), so table reads are a bounds check and a copy.
++        x.size = std::max(x.vsize, x.rawSize);
++        if (x.size > 64u << 20) return false;
++        x.data.assign(x.size, 0);
++        if (x.rawOffset < file_.size())
++            memcpy(x.data.data(), &file_[x.rawOffset], std::min<size_t>(x.rawSize, file_.size() - x.rawOffset));
++        sections_.push_back(std::move(x));
+     }
++    file_ = {};
+     return true;
+ }
+ 
+-bool ExeImage::Read(uint32_t va, void* out, size_t size) const {
+-    for (const Section& s : sections_) {
+-        if (va >= s.va && va + size <= s.va + std::max(s.vsize, s.rawSize)) {
+-            const uint32_t rel = va - s.va;
+-            uint8_t* o = static_cast<uint8_t*>(out);
+-            for (size_t i = 0; i < size; ++i) {
+-                // Bytes past the raw data (uninitialized .data) read as zero.
+-                o[i] = (rel + i < s.rawSize && s.rawOffset + rel + i < file_.size()) ? file_[s.rawOffset + rel + i] : 0;
+-            }
+-            return true;
+-        }
+-    }
+-    return false;
+-}
+-
+-uint32_t ExeImage::U32(uint32_t va) const {
+-    uint32_t v = 0;
+-    Read(va, &v, 4);
+-    return v;
+-}
+-
+-int16_t ExeImage::S16(uint32_t va) const {
+-    int16_t v = 0;
+-    Read(va, &v, 2);
+-    return v;
+-}
+-
+ std::string ExeImage::CStr(uint32_t va, size_t maxLen) const {
+     std::string s;
+     for (size_t i = 0; i < maxLen; ++i) {
+diff --git a/src/game/exe_image.h b/src/game/exe_image.h
+index 6ca5405..88924e8 100644
+--- a/src/game/exe_image.h
++++ b/src/game/exe_image.h
+@@ -4,6 +4,7 @@
+ 
+ #include <array>
+ #include <cstdint>
++#include <cstring>
+ #include <string>
+ #include <vector>
+ 
+@@ -15,14 +16,34 @@ class ExeImage {
+ public:
+     bool Load(const std::string& path);
+ 
+-    bool Read(uint32_t va, void* out, size_t size) const;
+-    uint32_t U32(uint32_t va) const;
+-    int16_t S16(uint32_t va) const;
++    bool Read(uint32_t va, void* out, size_t size) const {
++        for (const Section& s : sections_) {
++            const uint32_t rel = va - s.va;
++            if (va >= s.va && rel <= s.size && size <= s.size - rel) {
++                memcpy(out, s.data.data() + rel, size);
++                return true;
++            }
++        }
++        return false;
++    }
++    uint32_t U32(uint32_t va) const {
++        uint32_t v = 0;
++        Read(va, &v, 4);
++        return v;
++    }
++    int16_t S16(uint32_t va) const {
++        int16_t v = 0;
++        Read(va, &v, 2);
++        return v;
++    }
+     std::string CStr(uint32_t va, size_t maxLen = 64) const;  // empty if not a mapped ASCII string
+     bool InData(uint32_t va) const;  // inside .rdata/.data
+ 
+ private:
+-    struct Section { uint32_t va, vsize, rawOffset, rawSize; };
++    struct Section {
++        uint32_t va, vsize, rawOffset, rawSize, size;
++        std::vector<uint8_t> data;
++    };
+     std::vector<uint8_t> file_;
+     std::vector<Section> sections_;
+     uint32_t imageBase_ = 0;
+diff --git a/src/game/file_bytes.h b/src/game/file_bytes.h
+new file mode 100644
+index 0000000..042ce96
+--- /dev/null
++++ b/src/game/file_bytes.h
+@@ -0,0 +1,41 @@
++#pragma once
++
++// Whole-file reads in one block (the stream-iterator form costs a virtual call per byte, which shows on slow cores).
++
++#include <cstdint>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <string>
++#include <vector>
++
++namespace game {
++
++inline std::vector<uint8_t> ReadFileBytes(std::ifstream& f) {
++    std::vector<uint8_t> out;
++    if (!f) return out;
++    f.seekg(0, std::ios::end);
++    const std::streamoff size = f.tellg();
++    if (size <= 0) return out;
++    f.seekg(0);
++    out.resize(static_cast<size_t>(size));
++    f.read(reinterpret_cast<char*>(out.data()), size);
++    out.resize(static_cast<size_t>(f.gcount()));
++    return out;
++}
++
++inline std::vector<uint8_t> ReadFileBytes(const std::filesystem::path& path) {
++    std::ifstream f(path, std::ios::binary);
++    return ReadFileBytes(f);
++}
++
++// Motion files are read again for every motion they hold (all of them together are under 5 MB): keep them.
++inline const std::vector<uint8_t>& MotionFileBytes(const std::string& gameDir, const std::string& name) {
++    thread_local std::map<std::string, std::vector<uint8_t>> cache;
++    const std::string key = gameDir + "/mot/" + name;
++    auto it = cache.find(key);
++    if (it == cache.end()) it = cache.emplace(key, ReadFileBytes(std::filesystem::path(gameDir) / "mot" / name)).first;
++    return it->second;
++}
++
++}  // namespace game
+diff --git a/src/game/mstack.h b/src/game/mstack.h
+index 1b81faf..0f80904 100644
+--- a/src/game/mstack.h
++++ b/src/game/mstack.h
+@@ -19,10 +19,19 @@ constexpr double kToRad = 9.587379924285257e-05;   // double 0x004C4370 = 2*pi /
+ constexpr double kToAngle = 10430.378350470453;     // double 0x004C4378 = 65536 / (2*pi)
+ 
+ // fild angle; fmul qword K; fstp float (the angle is quantized to float precision); fcos / fsin.
++// The result depends on the integer angle alone, so recent angles are remembered (same values, no libm call).
++struct SinCosEntry { int a; float s, c; };
++inline thread_local SinCosEntry sinCosCache[4096] = {{0, 0.0f, 1.0f}};
+ inline void SinCos(int a, float* s, float* c) {
+-    const float ang = static_cast<float>(static_cast<double>(a) * kToRad);
+-    *c = static_cast<float>(std::cos(static_cast<double>(ang)));
+-    *s = static_cast<float>(std::sin(static_cast<double>(ang)));
++    SinCosEntry& e = sinCosCache[(static_cast<uint32_t>(a) ^ (static_cast<uint32_t>(a) >> 12)) & 4095];
++    if (e.a != a || (a == 0 && e.c == 0.0f)) {
++        const float ang = static_cast<float>(static_cast<double>(a) * kToRad);
++        e.c = static_cast<float>(std::cos(static_cast<double>(ang)));
++        e.s = static_cast<float>(std::sin(static_cast<double>(ang)));
++        e.a = a;
++    }
++    *s = e.s;
++    *c = e.c;
+ }
+ 
+ // 0x004A9E10
+diff --git a/src/game/props.cpp b/src/game/props.cpp
+index 412f098..96a0a30 100644
+--- a/src/game/props.cpp
++++ b/src/game/props.cpp
+@@ -1,3 +1,4 @@
++#include "game/file_bytes.h"
+ #include "props.h"
+ 
+ #include "mstack.h"
+@@ -30,7 +31,7 @@ Mat4 Scale(float x, float y, float z) {
+ 
+ std::vector<uint8_t> ReadFile(const std::string& path) {
+     std::ifstream f(path, std::ios::binary);
+-    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), {});
++    return ReadFileBytes(f);
+ }
+ }  // namespace
+ 
+@@ -100,7 +101,7 @@ bool LoadMotionById(const ExeImage& exe, const std::string& gameDir, int motionI
+     for (const MotionFileEntry& f : ListMotionFiles(exe)) {
+         for (int16_t id : f.motionIds) {
+             if (id != motionId) continue;
+-            const std::vector<uint8_t> file = ReadFile(gameDir + "/mot/" + f.name);
++            const std::vector<uint8_t>& file = MotionFileBytes(gameDir, f.name);
+             if (file.empty()) return false;
+             for (Motion& m : SplitMotionFile(exe, f, file, 0))
+                 if (m.id == motionId) {
+diff --git a/src/game/shoot_camera.cpp b/src/game/shoot_camera.cpp
+index 35e023a..e474bfa 100644
+--- a/src/game/shoot_camera.cpp
++++ b/src/game/shoot_camera.cpp
+@@ -4,6 +4,7 @@
+ #include <cstring>
+ 
+ #include "game/camera.h"
++#include "game/mstack.h"
+ 
+ // Precision model (CONFIRMED against the captured context angles/views): the game runs the x87 FPU with
+ // 24-bit precision control (Direct3D's default FPU setup), so every fadd/fsub/fmul/fdiv/fsqrt result is rounded
+@@ -23,9 +24,7 @@ float AngleToRadians(int angle) { return static_cast<float>(angle * kFromAngle);
+ 
+ // fsincos of the float angle, results stored as floats (0x004A99F0 / 0x004A9AE0 / 0x004A9BD0)
+ void SinCos(int angle, float* s, float* c) {
+-    const double a = AngleToRadians(angle);
+-    *s = static_cast<float>(std::sin(a));
+-    *c = static_cast<float>(std::cos(a));
++    mx::SinCos(angle, s, c);
+ }
+ }  // namespace
+ 
+diff --git a/src/game/typing_drill.cpp b/src/game/typing_drill.cpp
+index ad27843..5fa15d9 100644
+--- a/src/game/typing_drill.cpp
++++ b/src/game/typing_drill.cpp
+@@ -8,7 +8,7 @@
+ #include <iomanip>
+ #include <limits>
+ 
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+ #ifndef NOMINMAX
+ #define NOMINMAX
+ #endif
+@@ -381,7 +381,7 @@ bool TypingDrillController::save() const {
+             if (!std::filesystem::copy_file(destination,backup,std::filesystem::copy_options::none,error)) return false;
+         } else if (error) return false;
+     }
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     return MoveFileExW(temporary.c_str(),destination.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
+ #else
+     std::filesystem::rename(temporary,destination,error);
+diff --git a/src/game/world.cpp b/src/game/world.cpp
+index 2a11230..8505dae 100644
+--- a/src/game/world.cpp
++++ b/src/game/world.cpp
+@@ -1,3 +1,4 @@
++#include "game/file_bytes.h"
+ #include "game/world.h"
+ #include "game/world_nightshift.h"
+ 
+@@ -30,7 +31,7 @@ thread_local World::Impl* g_cur = nullptr;  // the world whose tasks are running
+ 
+ std::vector<uint8_t> ReadAll(const fs::path& p) {
+     std::ifstream f(p, std::ios::binary);
+-    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), {});
++    return ReadFileBytes(f);
+ }
+ 
+ float F32(const ExeImage& exe, uint32_t va) {
+@@ -407,7 +408,7 @@ const std::vector<std::array<uint32_t, 8>>& World::Impl::InlineRecords(int id) {
+     for (int i = 0; i < count && index < 0; ++i)
+         if (static_cast<uint16_t>(exe.S16(list + static_cast<uint32_t>(i) * 2)) == id) index = i;
+     std::ifstream f(std::filesystem::path(gameDir) / "pol" / name, std::ios::binary);
+-    std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), {});
++    std::vector<uint8_t> raw = ReadFileBytes(f);
+     if (index < 0 || raw.size() < 8) return out;
+     uint32_t want = 0;
+     memcpy(&want, raw.data(), 4);
+@@ -489,7 +490,7 @@ const Motion* World::Impl::EnemyMotion(int id, int nodes) {
+         for (const MotionFileEntry& f : motionFiles) {
+             if (!found.data.empty()) break;
+             if (std::find(f.motionIds.begin(), f.motionIds.end(), static_cast<int16_t>(id)) == f.motionIds.end()) continue;
+-            const std::vector<uint8_t> file = ReadAll(fs::path(gameDir) / "mot" / f.name);
++            const std::vector<uint8_t>& file = MotionFileBytes(gameDir, f.name);
+             for (Motion& m : SplitMotionFile(exe, f, file, nodes))
+                 if (m.id == id) found = std::move(m);
+             break;
+@@ -2030,4 +2031,58 @@ const std::vector<std::string>& World::Notes() const { return impl_->notes; }
+ const EventRunner& World::Events() const { return *impl_->runner; }
+ PrototypeStatus World::InspectPrototype() const { return PrototypeInspect(*impl_); }
+ 
++uint64_t World::UpcomingLoadsKey() const {
++    const Impl& w = *impl_;
++    if (w.gameMode == 7 && w.cfg.eventMode >= 0 && w.cfg.eventMode < 5) return 2ull << 40 | static_cast<uint64_t>(w.cfg.eventMode + 1);  // route map
++    if (w.gameMode != 6 || !w.runner) return 0;
++    return 1ull << 40 | static_cast<uint64_t>(w.cfg.eventMode & 0xFFFF) << 16 | static_cast<uint64_t>(w.runner->scene & 0xFFFF);
++}
++
++void World::UpcomingLoads(std::vector<int>* pol, std::vector<int>* tex) const {
++    const Impl& w = *impl_;
++    if (!w.runner) return;
++    const bool next = w.gameMode == 7;  // the route map after a stage: the next one's files, from its own tables
++    const int eventMode = w.cfg.eventMode + (next ? 1 : 0);
++    EventMemory nextMem;
++    if (next) {
++        const std::string table = w.exe.CStr(w.exe.U32(0x004D1C7C + 4 * w.exe.U32(0x00579928 + 4 * static_cast<uint32_t>(eventMode))));
++        if (table.empty()) return;
++        nextMem.Load(EventMemory::kCommonBase, ReadAll(fs::path(w.gameDir) / "evt" / "comevtbl.bin"));
++        nextMem.Load(EventMemory::kStageBase, ReadAll(fs::path(w.gameDir) / "evt" / table));
++    }
++    const EventMemory& mem = next ? nextMem : w.mem;
++    const auto add = [](std::vector<int>* out, uint32_t v) {
++        if (v < 1024 && std::find(out->begin(), out->end(), static_cast<int>(v)) == out->end()) out->push_back(static_cast<int>(v));
++    };
++    const auto scan = [&](int scene) {
++        for (int variant = 0; variant < 16; ++variant) {
++            uint32_t at = mem.Script(eventMode, scene, variant);
++            if (!at) break;
++            EventOp op;
++            for (int n = 0; n < 4096 && DecodeEvent(mem, at, op) && op.length; ++n, at += op.length) {
++                uint32_t v = 0, a = at + 4;
++                if (op.opcode == 0x50 && mem.Read(a, &v)) {
++                    uint16_t file = 0;
++                    if (v < 0x4000 && w.exe.Read(0x004E83B4 + v * 2, &file, 2)) add(pol, file);
++                } else if (op.opcode == 0x52 && mem.Read(a, &v)) add(pol, v);
++                else if (op.opcode == 0x54 && mem.Read(a, &v)) add(tex, v);
++                else if (op.opcode == 0x49) {  // one list per player choice
++                    for (; mem.Read(a, &v) && v != 0xFFFFFFFEu; a += 4) if (v != 0xFFFFFFFFu) add(pol, v);
++                }
++                if (op.opcode == 0x4E || op.opcode == 0x4F) break;
++            }
++        }
++    };
++    if (next) {  // its section geometry is drawn from the first frame on
++        StageSections s;
++        s.Load(w.exe, eventMode, w.cfg.gameType == 1);
++        for (const auto& [modelId, mode] : s.objects) {
++            uint16_t file = 0;
++            if (modelId > 0 && w.exe.Read(0x004E83B4 + static_cast<uint32_t>(modelId) * 2, &file, 2)) add(pol, file);
++        }
++    }
++    const int now = next ? 0 : w.runner->scene;
++    for (int scene = now; scene < 64; ++scene) scan(scene);
++}
++
+ }  // namespace game
+diff --git a/src/game/world.h b/src/game/world.h
+index 41ba3c3..036d979 100644
+--- a/src/game/world.h
++++ b/src/game/world.h
+@@ -601,6 +601,10 @@ public:
+     const std::vector<WorldDraw>& Draws() const;
+     const std::vector<NativeVisualEffect>& NativeVisualEffects() const;
+     const WorldHud& Hud() const;
++    // Port: the pol / texture files the stage's event scripts load, the current scene first (for the asset prefetch).
++    // key changes when the answer does.
++    uint64_t UpcomingLoadsKey() const;
++    void UpcomingLoads(std::vector<int>* pol, std::vector<int>* tex) const;
+     const WorldFeedback& Feedback() const;
+     // Fog, the env blocks and the light table after the last frame (renderer state).
+     const WorldLights& Lights() const;
+diff --git a/src/game/world_collision.cpp b/src/game/world_collision.cpp
+index 466a075..813775c 100644
+--- a/src/game/world_collision.cpp
++++ b/src/game/world_collision.cpp
+@@ -8,6 +8,7 @@
+ // 18 words each: plane (a, b, c, d), dominant axis (s32 0 / 1 / 2 = x / y / z), 4 vertices (x, y, z), material
+ // (non-zero word; the segment test returns it). Ops 0x10 / 0x11 give -1-terminated lists of mesh addresses.
+ 
++#include "game/file_bytes.h"
+ #include <cmath>
+ #include <cstdio>
+ #include <cstring>
+@@ -51,7 +52,7 @@ bool World::Impl::CollLoad() {
+             Note(std::string("collision file ") + names[i] + " missing");
+             continue;
+         }
+-        coli[i].assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
++        coli[i] = ReadFileBytes(f);
+     }
+     return true;
+ }
+diff --git a/src/game/world_typing_drill_game.cpp b/src/game/world_typing_drill_game.cpp
+index 0351c6b..4d89b7f 100644
+--- a/src/game/world_typing_drill_game.cpp
++++ b/src/game/world_typing_drill_game.cpp
+@@ -470,7 +470,7 @@ void Frame(Task& task) {
+                 if(e->behaviour==14) {
+                     const int ticks=e->counter1330;
+                     if(ticks==179||ticks==119||ticks==59)w.TypingSound(0x000A00A9);
+-                    if(ticks>0){sprite=0xB8E+(ticks-1)/60;alpha=float((ticks-1)%60)/60;}
++                    if(ticks>0){sprite=0xB8E +(ticks-1)/60;alpha=float((ticks-1)%60)/60;}
+                     else d.goTicks=60;
+                 } else {
+                     if(d.goTicks>0){sprite=0xBD0;alpha=float(--d.goTicks)/60;}
+diff --git a/src/game/world_typing_score_ui.cpp b/src/game/world_typing_score_ui.cpp
+index cbe6f0c..84db9b9 100644
+--- a/src/game/world_typing_score_ui.cpp
++++ b/src/game/world_typing_score_ui.cpp
+@@ -225,7 +225,7 @@ void StartTypingScoreUi(World::Impl& world,TypingScoreUi& ui,const TypingFinalEv
+     const std::time_t now=network ?
+         std::time_t(world.cfg.networkStartedAt ? world.cfg.networkStartedAt : 946684800u) : std::time(nullptr);
+     std::tm date{};
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     if (network) gmtime_s(&date,&now); else localtime_s(&date,&now);
+ #else
+     if (network) gmtime_r(&now,&date); else localtime_r(&now,&date);
+diff --git a/src/port/audio/audio_output.h b/src/port/audio/audio_output.h
+index e4af6c8..62ab6ee 100644
+--- a/src/port/audio/audio_output.h
++++ b/src/port/audio/audio_output.h
+@@ -4,6 +4,7 @@
+ // see game/sound_driver.h) that can be opened on the game directory. Backends: sdl_audio_backend.h (SDL3, every
+ // platform, the default) and xaudio_backend.h (XAudio2, Windows).
+ 
++#include "game/file_bytes.h"
+ #include <string>
+ #include <vector>
+ #include <fstream>
+@@ -32,7 +33,7 @@ protected:
+         }
+         std::ifstream file(SoundPath(gameDir,path),std::ios::binary);
+         if (!file) return false;
+-        out.assign(std::istreambuf_iterator<char>(file),{});
++        out = game::ReadFileBytes(file);
+         return true;
+     }
+ private:
+diff --git a/src/port/audio/sdl2_audio_backend.cpp b/src/port/audio/sdl2_audio_backend.cpp
+new file mode 100644
+index 0000000..6371395
+--- /dev/null
++++ b/src/port/audio/sdl2_audio_backend.cpp
+@@ -0,0 +1,270 @@
++// SDL2 sound output: one S16 stereo 44.1 kHz device, a small software mixer (linear interpolation) and a loader thread,
++// so opening a music file of several megabytes never blocks a game frame on the SD card.
++#include "sdl2_audio_backend.h"
++#include "loop_region.h"
++
++#include <SDL.h>
++
++#include <algorithm>
++#include <atomic>
++#include <condition_variable>
++#include <cstdio>
++#include <cstring>
++#include <deque>
++#include <mutex>
++#include <thread>
++
++#include "game/sound_table.h"
++
++namespace port {
++namespace {
++
++struct Pcm {
++    std::unique_ptr<uint8_t[]> bytes;
++    size_t frames = 0;
++    std::atomic<size_t> ready{0};      // frames loaded so far
++    std::atomic<bool> cancelled{false};
++    int channels = 1, bits = 8, rate = 22050, frameBytes = 1;
++
++    float At(size_t frame, int c) const {
++        const uint8_t* p = bytes.get() + frame * frameBytes;
++        if (channels == 1) c = 0;
++        if (bits == 8) return (static_cast<int>(p[c]) - 128) * 256.0f;
++        int16_t v;
++        std::memcpy(&v, p + c * 2, 2);
++        return v;
++    }
++};
++
++class Loader {
++public:
++    ~Loader() {
++        { std::lock_guard<std::mutex> l(m_); stop_ = true; }
++        cv_.notify_all();
++        if (t_.joinable()) t_.join();
++    }
++    void Add(std::shared_ptr<Pcm> pcm, FILE* f) {
++        { std::lock_guard<std::mutex> l(m_); jobs_.push_back({std::move(pcm), f}); }
++        if (!t_.joinable()) t_ = std::thread([this] { Run(); });
++        cv_.notify_one();
++    }
++private:
++    struct Job { std::shared_ptr<Pcm> pcm; FILE* f; };
++    void Run() {
++        std::unique_lock<std::mutex> l(m_);
++        for (;;) {
++            cv_.wait(l, [this] { return stop_ || !jobs_.empty(); });
++            if (stop_) { for (auto& j : jobs_) fclose(j.f); return; }
++            Job j = std::move(jobs_.front());
++            jobs_.pop_front();
++            l.unlock();
++            const size_t chunk = 65536 / j.pcm->frameBytes;
++            size_t done = 0;
++            bool eof = false;
++            // One chunk of every waiting file at a time: a short effect never waits behind a long song.
++            if (!j.pcm->cancelled) {
++                done = j.pcm->ready.load(std::memory_order_relaxed);
++                const size_t want = std::min(chunk, j.pcm->frames - done);
++                const size_t got = fread(j.pcm->bytes.get() + done * j.pcm->frameBytes, j.pcm->frameBytes, want, j.f);
++                if (got < want) {  // truncated file: the rest is silence
++                    std::memset(j.pcm->bytes.get() + (done + got) * j.pcm->frameBytes, j.pcm->bits == 8 ? 128 : 0,
++                                (j.pcm->frames - done - got) * j.pcm->frameBytes);
++                    done = j.pcm->frames;
++                    eof = true;
++                } else done += got;
++                j.pcm->ready.store(done, std::memory_order_release);
++            } else eof = true;
++            const bool finished = eof || done >= j.pcm->frames;
++            if (finished) fclose(j.f);
++            l.lock();
++            if (!finished) jobs_.push_back(std::move(j));
++        }
++    }
++    std::mutex m_;
++    std::condition_variable cv_;
++    std::deque<Job> jobs_;
++    std::thread t_;
++    bool stop_ = false;
++};
++
++class Sdl2Audio final : public AudioOutput {
++public:
++    ~Sdl2Audio() override {
++        if (dev_) SDL_CloseAudioDevice(dev_);
++        for (auto& c : ch_) if (c.pcm) c.pcm->cancelled = true;
++        if (init_) SDL_QuitSubSystem(SDL_INIT_AUDIO);
++    }
++    const char* Name() const override { return "sdl2"; }
++    bool Init(const std::string& gameDir) override {
++        dir_ = gameDir;
++        if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) return false;
++        init_ = true;
++        SDL_AudioSpec want{}, have{};
++        want.freq = 44100;
++        want.format = AUDIO_S16SYS;
++        want.channels = 2;
++        want.samples = 1024;
++        want.callback = [](void* u, Uint8* out, int len) { static_cast<Sdl2Audio*>(u)->Mix(reinterpret_cast<int16_t*>(out), len / 4); };
++        want.userdata = this;
++        dev_ = SDL_OpenAudioDevice(nullptr, 0, &want, &have, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE | SDL_AUDIO_ALLOW_SAMPLES_CHANGE);
++        if (!dev_) return false;
++        rate_ = have.freq;
++        mix_.resize(static_cast<size_t>(std::max<int>(have.samples, 1024)) * 2);
++        SDL_PauseAudioDevice(dev_, 0);
++        return true;
++    }
++
++    bool Open(int ch, const std::string& path, bool streamed) override {
++        Channel& c = ch_[ch];
++        if (!dev_ || c.pcm) return false;
++        auto pcm = std::make_shared<Pcm>();
++        const bool plain = path.rfind("NaomiSound/", 0) != 0 && path.rfind("TypingSound/", 0) != 0;
++        std::vector<uint8_t> head;
++        FILE* f = nullptr;
++        if (plain) {
++            f = fopen(SoundPath(dir_, path).c_str(), "rb");
++            if (!f) return false;
++            head.resize(4096);
++            head.resize(fread(head.data(), 1, head.size(), f));
++        } else if (!ReadSoundBytes(dir_, path, head)) return false;
++        game::WavInfo w;
++        bool ok = game::ParseWavHeader(head.data(), head.size(), w);
++        if (!ok && f) {  // unusual header: take the slow way
++            fclose(f);
++            f = nullptr;
++            ok = ReadSoundBytes(dir_, path, head) && game::ParseWavHeader(head.data(), head.size(), w);
++        }
++        ok = ok && w.formatTag == 1 && (w.bitsPerSample == 8 || w.bitsPerSample == 16) && (w.channels == 1 || w.channels == 2) && w.sampleRate > 0;
++        size_t size = 0;
++        if (ok) {
++            size_t total = head.size();
++            if (f) { fseek(f, 0, SEEK_END); total = static_cast<size_t>(ftell(f)); }
++            size = w.dataOffset < total ? std::min<size_t>(w.dataSize, total - w.dataOffset) : 0;
++            pcm->channels = w.channels;
++            pcm->bits = w.bitsPerSample;
++            pcm->rate = static_cast<int>(w.sampleRate);
++            pcm->frameBytes = w.channels * w.bitsPerSample / 8;
++            pcm->frames = size / pcm->frameBytes;
++            ok = pcm->frames > 0;
++        }
++        if (!ok) { if (f) fclose(f); return false; }
++        pcm->bytes.reset(new uint8_t[pcm->frames * pcm->frameBytes]);
++        if (f) {
++            fseek(f, static_cast<long>(w.dataOffset), SEEK_SET);
++            loader_.Add(pcm, f);
++        } else {
++            std::memcpy(pcm->bytes.get(), head.data() + w.dataOffset, pcm->frames * pcm->frameBytes);
++            pcm->ready = pcm->frames;
++        }
++        Lock l(dev_);
++        const float gain = c.gain;
++        c = {};
++        c.gain = gain;
++        c.pcm = std::move(pcm);
++        c.streamed = streamed;
++        return true;
++    }
++    bool Duplicate(int src, int dst) override {
++        if (ch_[dst].pcm || !ch_[src].pcm || ch_[src].streamed) return false;
++        Lock l(dev_);
++        const float gain = ch_[dst].gain;
++        ch_[dst] = {};
++        ch_[dst].gain = gain;
++        ch_[dst].pcm = ch_[src].pcm;
++        return true;
++    }
++    bool SetLoopRegion(int ch, uint32_t a, uint32_t b, uint32_t sourceRate) override {
++        Channel& c = ch_[ch];
++        PcmLoopRegion r;
++        if (!c.pcm || c.queued || !ResolveLoopRegion(a, b, sourceRate, c.pcm->rate, c.pcm->frames, r)) return false;
++        Lock l(dev_);
++        c.region = r;
++        return true;
++    }
++    bool Play(int ch, bool loop) override {
++        Channel& c = ch_[ch];
++        if (!c.pcm) return false;
++        Lock l(dev_);
++        const bool resume = c.queued && !c.running;  // paused: go on from the current position
++        if (!resume || c.loop != loop) { c.pos = 0; c.loop = loop; c.ended = false; c.queued = true; }
++        c.running = true;
++        return true;
++    }
++    void Pause(int ch) override { Lock l(dev_); ch_[ch].running = false; }
++    void Stop(int ch) override { Lock l(dev_); Channel& c = ch_[ch]; c.pos = 0; c.queued = c.running = c.ended = false; }
++    void Release(int ch) override {
++        std::shared_ptr<Pcm> old;  // freed outside the lock
++        Lock l(dev_);
++        Channel& c = ch_[ch];
++        old = std::move(c.pcm);
++        const float gain = c.gain;
++        c = {};
++        c.gain = gain;
++        if (old && old.use_count() <= 2) old->cancelled = !SharedElsewhere(old.get());
++    }
++    bool IsPlaying(int ch) override { Lock l(dev_); return ch_[ch].pcm && ch_[ch].running && !ch_[ch].ended; }
++    void SetGain(int ch, float g) override { Lock l(dev_); ch_[ch].gain = g; }
++
++private:
++    struct Channel {
++        std::shared_ptr<Pcm> pcm;
++        PcmLoopRegion region;
++        double pos = 0;
++        float gain = 1;
++        bool streamed = false, loop = false, queued = false, running = false, ended = false;
++    };
++    struct Lock {
++        explicit Lock(SDL_AudioDeviceID d) : d(d) { if (d) SDL_LockAudioDevice(d); }
++        ~Lock() { if (d) SDL_UnlockAudioDevice(d); }
++        SDL_AudioDeviceID d;
++    };
++    bool SharedElsewhere(const Pcm* p) const {
++        for (const auto& c : ch_) if (c.pcm.get() == p) return true;
++        return false;
++    }
++    void Mix(int16_t* out, int frames) {
++        if (mix_.size() < static_cast<size_t>(frames) * 2) mix_.resize(static_cast<size_t>(frames) * 2);
++        std::fill_n(mix_.begin(), frames * 2, 0.0f);
++        for (Channel& c : ch_) {
++            if (!c.pcm || !c.running || c.ended) continue;
++            const Pcm& p = *c.pcm;
++            const bool region = c.loop && c.region.Active();
++            const size_t end = region ? c.region.end : p.frames, begin = region ? c.region.begin : 0;
++            const size_t ready = p.ready.load(std::memory_order_acquire);
++            const double step = static_cast<double>(p.rate) / rate_;
++            for (int i = 0; i < frames; ++i) {
++                size_t a = static_cast<size_t>(c.pos);
++                if (a >= end) {
++                    if (!c.loop) { c.ended = true; break; }
++                    c.pos = begin + (c.pos - end);
++                    a = static_cast<size_t>(c.pos);
++                    if (a >= end) { c.pos = begin; a = begin; }
++                }
++                size_t b = a + 1;
++                if (b >= end) b = c.loop ? begin : a;
++                if (a >= ready || b >= ready) break;  // not loaded yet: hold the position
++                const float t = static_cast<float>(c.pos - static_cast<double>(a));
++                const float l0 = p.At(a, 0), l1 = p.At(b, 0);
++                const float l = (l0 + (l1 - l0) * t) * c.gain;
++                float r = l;
++                if (p.channels == 2) { const float r0 = p.At(a, 1), r1 = p.At(b, 1); r = (r0 + (r1 - r0) * t) * c.gain; }
++                mix_[i * 2] += l;
++                mix_[i * 2 + 1] += r;
++                c.pos += step;
++            }
++        }
++        for (int i = 0; i < frames * 2; ++i) out[i] = static_cast<int16_t>(std::clamp(mix_[i], -32768.0f, 32767.0f));
++    }
++
++    std::string dir_;
++    bool init_ = false;
++    int rate_ = 44100;
++    std::vector<float> mix_;
++    Channel ch_[game::kSndChannels];
++    Loader loader_;
++    SDL_AudioDeviceID dev_ = 0;
++};
++
++}  // namespace
++std::unique_ptr<AudioOutput> CreateSdl2Audio() { return std::make_unique<Sdl2Audio>(); }
++}  // namespace port
+diff --git a/src/port/audio/sdl2_audio_backend.h b/src/port/audio/sdl2_audio_backend.h
+new file mode 100644
+index 0000000..95f6e99
+--- /dev/null
++++ b/src/port/audio/sdl2_audio_backend.h
+@@ -0,0 +1,4 @@
++#pragma once
++#include <memory>
++#include "audio_output.h"
++namespace port { std::unique_ptr<AudioOutput> CreateSdl2Audio(); }
+diff --git a/src/port/input/native_gun_feedback.cpp b/src/port/input/native_gun_feedback.cpp
+index b8eebf6..7ccdaa8 100644
+--- a/src/port/input/native_gun_feedback.cpp
++++ b/src/port/input/native_gun_feedback.cpp
+@@ -8,7 +8,7 @@
+ #include <thread>
+ #include <utility>
+ 
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+ #include <windows.h>
+ #endif
+ 
+@@ -64,7 +64,7 @@ class NativeSerialTransport final : public SerialTransport {
+ public:
+     ~NativeSerialTransport() override { Close(); }
+     bool Open(int port) override {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+         Close();
+         if (port < 1 || port > 256) return false;
+         const std::wstring path = L"\\\\.\\COM" + std::to_wstring(port);
+@@ -91,7 +91,7 @@ public:
+ #endif
+     }
+     bool Write(std::string_view bytes) override {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+         if (handle_ == INVALID_HANDLE_VALUE || !event_ || bytes.empty() || bytes.size() > 128) return false;
+         OVERLAPPED ov{}; ov.hEvent = event_; ResetEvent(event_);
+         DWORD written = 0;
+@@ -111,13 +111,13 @@ public:
+ #endif
+     }
+     void Close() override {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+         if (handle_ != INVALID_HANDLE_VALUE) { CancelIoEx(handle_, nullptr); CloseHandle(handle_); handle_ = INVALID_HANDLE_VALUE; }
+         if (event_) { CloseHandle(event_); event_ = nullptr; }
+ #endif
+     }
+ private:
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     HANDLE handle_ = INVALID_HANDLE_VALUE;
+     HANDLE event_ = nullptr;
+ #endif
+diff --git a/src/port/input/sinden_feedback.cpp b/src/port/input/sinden_feedback.cpp
+index 72de8fc..a87a5cd 100644
+--- a/src/port/input/sinden_feedback.cpp
++++ b/src/port/input/sinden_feedback.cpp
+@@ -7,7 +7,7 @@
+ #include <mutex>
+ #include <thread>
+ 
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+ #ifndef WIN32_LEAN_AND_MEAN
+ #define WIN32_LEAN_AND_MEAN
+ #endif
+@@ -27,7 +27,7 @@ constexpr auto kPulseExpiry = std::chrono::milliseconds(150);
+ 
+ bool ValidSlot(int slot) { return slot >= 0 && slot < 2; }
+ 
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+ // RecoilTcpServerReadme.txt in the official v2.08b driver defines ASCII
+ // commands, but only says commands must be separate messages. It defines no
+ // delimiter/length prefix. One command per connection with a send half-close
+@@ -106,7 +106,7 @@ struct SindenFeedback::Impl {
+     }
+ 
+     void Run() {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+         WSADATA data{};
+         const bool socketsReady = WSAStartup(MAKEWORD(2, 2), &data) == 0;
+ #else
+@@ -174,7 +174,7 @@ struct SindenFeedback::Impl {
+             }
+             if (ending) break;
+         }
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+         if (socketsReady) WSACleanup();
+ #endif
+     }
+diff --git a/src/port/input/wii_remote.cpp b/src/port/input/wii_remote.cpp
+index 48362eb..65f59a3 100644
+--- a/src/port/input/wii_remote.cpp
++++ b/src/port/input/wii_remote.cpp
+@@ -89,7 +89,7 @@ std::array<uint8_t,22> WriteRegister(uint32_t addr,const uint8_t* data,size_t n)
+     b[0]=0x16;b[1]=0x04;b[2]=uint8_t(addr>>16);b[3]=uint8_t(addr>>8);b[4]=uint8_t(addr);b[5]=uint8_t(n);
+     std::copy(data,data+n,b.begin()+6);return b;
+ }
+-#ifndef _WIN32
++#ifndef HOTD2_WIN32
+ class Unavailable final:public Backend {
+ public:void Enable(bool,bool)override{} void Scan()override{} void Disconnect(int)override{} void SwapPlayers()override{}
+ Snapshot Poll()override{Snapshot s;s.message="Native Wii Remote connections require Windows";return s;}
+diff --git a/src/port/input/wii_remote_win.cpp b/src/port/input/wii_remote_win.cpp
+index b0a5eb8..2d68d35 100644
+--- a/src/port/input/wii_remote_win.cpp
++++ b/src/port/input/wii_remote_win.cpp
+@@ -1,5 +1,5 @@
+ #include "wii_remote.h"
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+ #include <windows.h>
+ #include <bluetoothapis.h>
+ #include <hidsdi.h>
+diff --git a/src/port/net/netplay.cpp b/src/port/net/netplay.cpp
+index 2cb7abb..340d5ca 100644
+--- a/src/port/net/netplay.cpp
++++ b/src/port/net/netplay.cpp
+@@ -23,6 +23,8 @@
+ #include <sys/socket.h>
+ #include <unistd.h>
+ using SOCKET = int;
++constexpr SOCKET INVALID_SOCKET = -1;
++inline int closesocket(SOCKET s) { return close(s); }
+ #endif
+ 
+ namespace port::net {
+diff --git a/src/port/platform/case_fopen.cpp b/src/port/platform/case_fopen.cpp
+new file mode 100644
+index 0000000..0ce39d0
+--- /dev/null
++++ b/src/port/platform/case_fopen.cpp
+@@ -0,0 +1,62 @@
++// The original's file tables mix '\\' and letter case ("Sound\\SE\\X.WAV" for sound/SE/x.wav). On a case-sensitive
++// file system a failed read-only fopen is retried through a cached, case-insensitive index of the directories.
++#include <dirent.h>
++#include <dlfcn.h>
++#include <strings.h>
++
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace {
++using OpenFn = FILE* (*)(const char*, const char*);
++
++const std::vector<std::string>& List(const std::string& dir) {
++    static std::map<std::string, std::vector<std::string>> cache;
++    auto it = cache.find(dir);
++    if (it != cache.end()) return it->second;
++    auto& names = cache[dir];
++    if (DIR* d = opendir(dir.c_str())) {
++        while (const dirent* e = readdir(d)) names.emplace_back(e->d_name);
++        closedir(d);
++    }
++    return names;
++}
++std::string Resolve(std::string p) {
++    static std::mutex m;
++    std::lock_guard<std::mutex> lock(m);
++    std::replace(p.begin(), p.end(), '\\', '/');
++    std::string out = !p.empty() && p[0] == '/' ? "/" : "";
++    for (size_t i = 0; i < p.size();) {
++        const size_t e = std::min(p.find('/', i), p.size());
++        const std::string part = p.substr(i, e - i);
++        i = e + 1;
++        if (part.empty()) continue;
++        std::string found;
++        for (const auto& n : List(out.empty() ? "." : out)) {
++            if (n == part) { found = n; break; }
++            if (found.empty() && strcasecmp(n.c_str(), part.c_str()) == 0) found = n;
++        }
++        if (found.empty()) return {};
++        if (!out.empty() && out.back() != '/') out += '/';
++        out += found;
++    }
++    return out;
++}
++FILE* Open(const char* symbol, const char* path, const char* mode) {
++    const auto real = reinterpret_cast<OpenFn>(dlsym(RTLD_NEXT, symbol));
++    FILE* f = real(path, mode);
++    if (f || mode[0] != 'r' || strchr(mode, '+')) return f;
++    const size_t n = strlen(path);  // only the game's own data files, not the system's lookups
++    if (n < 4 || (strcasecmp(path + n - 4, ".bin") && strcasecmp(path + n - 4, ".wav") && strcasecmp(path + n - 4, ".exe"))) return f;
++    const std::string alt = Resolve(path);
++    return alt.empty() ? nullptr : real(alt.c_str(), mode);
++}
++}  // namespace
++
++extern "C" __attribute__((visibility("default"))) FILE* fopen(const char* p, const char* m) { return Open("fopen", p, m); }
++extern "C" __attribute__((visibility("default"))) FILE* fopen64(const char* p, const char* m) { return Open("fopen64", p, m); }
+diff --git a/src/port/platform/libc_memory.cpp b/src/port/platform/libc_memory.cpp
+new file mode 100644
+index 0000000..6306968
+--- /dev/null
++++ b/src/port/platform/libc_memory.cpp
+@@ -0,0 +1,46 @@
++// Zig links its own generic memcpy / memmove / memset / memcmp into the program (memcmp compares byte by byte), and
++// exports them, so SDL and the GL driver would use them as well. Hidden versions that forward to the C library's tuned
++// ones keep both the program and the libraries on the fast path.
++#if defined(__linux__) && defined(__aarch64__)
++#include <dlfcn.h>
++#include <stddef.h>
++#define PLAIN __attribute__((no_builtin, noinline))
++namespace {
++PLAIN void* PlainCopy(void* d, const void* s, size_t n) {
++    auto* a = static_cast<volatile unsigned char*>(d);
++    auto* b = static_cast<const unsigned char*>(s);
++    if (reinterpret_cast<size_t>(d) <= reinterpret_cast<size_t>(s)) for (size_t i = 0; i < n; ++i) a[i] = b[i];
++    else while (n--) a[n] = b[n];
++    return d;
++}
++PLAIN void* PlainSet(void* d, int c, size_t n) {
++    auto* a = static_cast<volatile unsigned char*>(d);
++    for (size_t i = 0; i < n; ++i) a[i] = static_cast<unsigned char>(c);
++    return d;
++}
++PLAIN int PlainCompare(const void* x, const void* y, size_t n) {
++    auto* a = static_cast<const volatile unsigned char*>(x);
++    auto* b = static_cast<const volatile unsigned char*>(y);
++    for (size_t i = 0; i < n; ++i) if (a[i] != b[i]) return a[i] - b[i];
++    return 0;
++}
++using Copy = void* (*)(void*, const void*, size_t);
++using Set = void* (*)(void*, int, size_t);
++using Compare = int (*)(const void*, const void*, size_t);
++constinit Copy copy = PlainCopy, move = PlainCopy;  // until the constructor below has run
++constinit Set set = PlainSet;
++constinit Compare compare = PlainCompare;
++__attribute__((constructor(101))) void Resolve() {
++    if (void* p = dlsym(RTLD_DEFAULT, "memcpy")) copy = reinterpret_cast<Copy>(p);
++    if (void* p = dlsym(RTLD_DEFAULT, "memmove")) move = reinterpret_cast<Copy>(p);
++    if (void* p = dlsym(RTLD_DEFAULT, "memset")) set = reinterpret_cast<Set>(p);
++    if (void* p = dlsym(RTLD_DEFAULT, "memcmp")) compare = reinterpret_cast<Compare>(p);
++}
++}  // namespace
++#define HIDDEN extern "C" __attribute__((visibility("hidden"), no_builtin))
++HIDDEN void* memcpy(void* d, const void* s, size_t n) { return copy(d, s, n); }
++HIDDEN void* memmove(void* d, const void* s, size_t n) { return move(d, s, n); }
++HIDDEN void* memset(void* d, int c, size_t n) { return set(d, c, n); }
++HIDDEN int memcmp(const void* a, const void* b, size_t n) { return compare(a, b, n); }
++HIDDEN int bcmp(const void* a, const void* b, size_t n) { return compare(a, b, n); }
++#endif
+diff --git a/src/port/platform/pc_test_compat.h b/src/port/platform/pc_test_compat.h
+new file mode 100644
+index 0000000..896ad77
+--- /dev/null
++++ b/src/port/platform/pc_test_compat.h
+@@ -0,0 +1,9 @@
++#pragma once
++// PC test build only (Windows): the few POSIX calls the shared code uses.
++#if defined(_WIN32) && defined(__cplusplus)
++#include <cstdlib>
++#include <ctime>
++inline int setenv(const char* k, const char* v, int) { return _putenv_s(k, v); }
++inline tm* gmtime_r(const time_t* t, tm* o) { return gmtime_s(o, t) ? nullptr : o; }
++inline tm* localtime_r(const time_t* t, tm* o) { return localtime_s(o, t) ? nullptr : o; }
++#endif
+diff --git a/src/port/platform/platform_sdl.cpp b/src/port/platform/platform_sdl.cpp
+index 7a21c8a..c7d48f4 100644
+--- a/src/port/platform/platform_sdl.cpp
++++ b/src/port/platform/platform_sdl.cpp
+@@ -11,7 +11,7 @@
+ #include "input/pointer_guns.h"
+ #include "input/touch_guns.h"
+ 
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+ #include <windows.h>
+ 
+ #include "audio/xaudio_backend.h"
+@@ -26,7 +26,7 @@
+ namespace platform {
+ 
+ Renderer DefaultRenderer() {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     return Renderer::D3D11;
+ #else
+     return Renderer::SdlGpu;
+@@ -250,7 +250,7 @@ struct Platform::Impl {
+     }
+     // Application activation (Event::Type::Focus): the last state reported, and the state the platform saw last.
+     bool activeReported = true, activeNow = true;
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     HWND hwnd = nullptr;
+     input::RawInputGuns raw;
+     // WM_ACTIVATEAPP is sent (not posted), so it never passes SDL's message hook: the window procedure is subclassed.
+@@ -271,7 +271,7 @@ struct Platform::Impl {
+ 
+     // The system pointer over the client area, normalized (outside the window: outside 0..1).
+     bool PointerQuery(float* nx, float* ny) const {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+         POINT pt;
+         RECT rc;
+         if (!hwnd || !GetCursorPos(&pt)) return false;
+@@ -301,7 +301,7 @@ struct Platform::Impl {
+     }
+ };
+ 
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+ Platform::Impl* Platform::Impl::activeImpl = nullptr;
+ #endif
+ 
+@@ -310,7 +310,7 @@ Platform::Platform() : impl_(std::make_unique<Impl>()) {}
+ Platform::~Platform() {
+     SetCursorConfined(false);
+     SetCursorVisible(true);
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     if (impl_->sdlVideo) SDL_SetWindowsMessageHook(nullptr, nullptr);
+     if (impl_->sdlProc && impl_->hwnd) SetWindowLongPtrW(impl_->hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(impl_->sdlProc));
+     if (Impl::activeImpl == impl_.get()) Impl::activeImpl = nullptr;
+@@ -329,7 +329,7 @@ bool Platform::Init(const Options& o, std::string* error) {
+     if (!o.window) return true;  // headless
+     m.input = o.input;
+     if (m.input == Input::Auto) {
+-#if defined(_WIN32)
++#if defined(HOTD2_WIN32)
+         m.input = Input::RawInput;
+ #elif defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)
+         m.input = Input::Touch;
+@@ -337,12 +337,12 @@ bool Platform::Init(const Options& o, std::string* error) {
+         m.input = Input::Mouse;
+ #endif
+     }
+-#ifndef _WIN32
++#ifndef HOTD2_WIN32
+     if (m.input == Input::RawInput) m.input = Input::Mouse;
+ #endif
+     // Touch on a desktop: let the mouse produce finger events for testing (left button = one finger).
+     if (o.guns && m.input == Input::Touch) SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "1");
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     // SDL's raw keyboard path supplies distinct device IDs for local two-keyboard play.
+     if (o.guns) SDL_SetHint(SDL_HINT_WINDOWS_RAW_KEYBOARD, "1");
+ #endif
+@@ -356,7 +356,7 @@ bool Platform::Init(const Options& o, std::string* error) {
+         if (error) *error = std::string("SDL_CreateWindow: ") + SDL_GetError();
+         return false;
+     }
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     m.hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(m.window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+     if (m.hwnd && !Impl::activeImpl) {
+         Impl::activeImpl = &m;
+@@ -374,7 +374,7 @@ bool Platform::Init(const Options& o, std::string* error) {
+         m.gamepadUpdateNS = SDL_GetTicksNS();
+         m.cursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_CROSSHAIR);
+         if (m.cursor) SDL_SetCursor(m.cursor);
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+         m.raw.Raw().setup = &m.lightguns;
+         SDL_SetWindowsMessageHook(&Impl::MessageHook, &m);
+         if (m.input == Input::RawInput) {
+@@ -400,7 +400,7 @@ bool Platform::Init(const Options& o, std::string* error) {
+ 
+ bool Platform::ShowWindow(std::string* error) {
+     if (!impl_->window) return true;  // headless: do not initialize video or affect another window
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     const auto flags = SDL_GetWindowFlags(impl_->window);
+     const bool pendingFullscreen = (flags & SDL_WINDOW_HIDDEN) && (flags & SDL_WINDOW_FULLSCREEN);
+     // SDL temporarily uses its borderless-windowed style before applying pending fullscreen. Its Windows defaults
+@@ -418,7 +418,7 @@ bool Platform::ShowWindow(std::string* error) {
+ #endif
+     const bool shown = SDL_ShowWindow(impl_->window) && SDL_SyncWindow(impl_->window);
+     if (!shown && error) *error = std::string("Show window: ") + SDL_GetError();
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     if (pendingFullscreen) for (int i = 0; i < 2; ++i) {
+         SDL_ResetHint(hints[i]);
+         if (hadPrevious[i] && !SDL_SetHint(hints[i], previous[i].c_str()) &&
+@@ -482,7 +482,7 @@ bool Platform::PollEvent(Event* e) {
+                         m.gamepads.SetButton(slot, binding.game, ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN);
+             }
+             continue;
+-#ifndef _WIN32
++#ifndef HOTD2_WIN32
+         case SDL_EVENT_WINDOW_FOCUS_GAINED:
+         case SDL_EVENT_WINDOW_FOCUS_LOST:
+             m.activeNow = ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
+@@ -620,12 +620,12 @@ bool Platform::SetInput(Input mode, std::string* error) {
+     if(mode!=Input::Mouse && mode!=Input::RawInput){if(error)*error="Choose mouse or light guns";return false;}
+     if(!m.window || !m.opt.guns){if(error)*error="Input requires a game window";return false;}
+     if(mode==m.input)return true;
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     if(mode==Input::RawInput && !m.raw.Init(m.hwnd)){if(error)*error="Could not read light guns";return false;}
+ #else
+     if(mode==Input::RawInput){if(error)*error="Separate light guns require Windows";return false;}
+ #endif
+-    #ifdef _WIN32
++    #ifdef HOTD2_WIN32
+     m.raw.Raw().ClearDevices();
+     #endif
+     m.lightguns.ClearLive();
+@@ -744,7 +744,7 @@ std::unique_ptr<port::GpuDevice> Platform::CreateGpu(Renderer r, int width, int
+     d.followWindowSize = followWindowSize;
+     d.syncInterval = syncInterval;
+     if (r == Renderer::D3D11) {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+         d.nativeWindow = m.hwnd;
+         return port::CreateD3D11Device(d, error);
+ #else
+@@ -753,7 +753,7 @@ std::unique_ptr<port::GpuDevice> Platform::CreateGpu(Renderer r, int width, int
+ #endif
+     }
+     if (r == Renderer::D3D12) {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+         d.nativeWindow = m.hwnd;
+         return port::CreateD3D12Device(d, error);
+ #else
+@@ -780,7 +780,7 @@ std::unique_ptr<port::GpuDevice> Platform::CreateGpu(Renderer r, int width, int
+ std::unique_ptr<port::AudioOutput> Platform::CreateAudio(Audio a, const std::string& gameDir, std::string* error) {
+     std::unique_ptr<port::AudioOutput> out;
+     if (a == Audio::XAudio2) {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+         out = std::make_unique<port::XAudioBackend>();
+ #else
+         if (error) *error = "XAudio2 is only available on Windows";
+diff --git a/src/port/platform/platform_sdl2.cpp b/src/port/platform/platform_sdl2.cpp
+new file mode 100644
+index 0000000..b260971
+--- /dev/null
++++ b/src/port/platform/platform_sdl2.cpp
+@@ -0,0 +1,464 @@
++// Platform layer on the system's SDL2 + OpenGL ES 3 (PortMaster handhelds). Same interface as platform_sdl.cpp (SDL3).
++#include "platform.h"
++
++#include <SDL.h>
++
++#include <algorithm>
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++#include "audio/sdl2_audio_backend.h"
++#include "input/pointer_guns.h"
++#include "render/gles_device.h"
++#ifdef HOTD2_REFERENCE_D3D11  // PC test build: the upstream renderer, for image comparison
++#include "render/d3d11_device.h"
++#endif
++
++namespace platform {
++
++Renderer DefaultRenderer() { return Renderer::SdlGpu; }  // the only renderer of this build: OpenGL ES 3
++bool ParseRenderer(const std::string& s, Renderer* out) {
++    *out = Renderer::SdlGpu;
++#ifdef HOTD2_REFERENCE_D3D11
++    if (s == "d3d11") { *out = Renderer::D3D11; return true; }
++#endif
++    return s == "gles" || s == "sdlgpu" || s == "gpu";
++}
++bool ParseInput(const std::string& s, Input* out) { *out = Input::Mouse; return s == "auto" || s == "mouse"; }
++bool ParseAudio(const std::string& s, Audio* out) { *out = Audio::Sdl; return s == "sdl"; }
++const char* Name(Renderer) { return "gles"; }
++bool ParseCommonArg(int argc, char** argv, int& i, CommonOptions* o) {
++    const std::string a = argv[i];
++    if (i + 1 >= argc) return false;
++    const std::string v = argv[i + 1];
++    bool ok;
++    if (a == "--renderer") ok = ParseRenderer(v, &o->renderer);
++    else if (a == "--input") ok = ParseInput(v, &o->input);
++    else if (a == "--audio-backend") ok = ParseAudio(v, &o->audio);
++    else return false;
++    if (!ok) fprintf(stderr, "%s: unknown value %s\n", a.c_str(), v.c_str());
++    ++i;
++    return true;
++}
++const char* CommonUsage() { return "[--renderer gles] [--input mouse] [--audio-backend sdl]"; }
++
++namespace {
++using GB = input::GamepadButton;
++using GA = input::GamepadAxis;
++constexpr struct { SDL_GameControllerAxis sdl; GA game; } kAxes[] = {
++    {SDL_CONTROLLER_AXIS_LEFTX, GA::LeftX}, {SDL_CONTROLLER_AXIS_LEFTY, GA::LeftY},
++    {SDL_CONTROLLER_AXIS_RIGHTX, GA::RightX}, {SDL_CONTROLLER_AXIS_RIGHTY, GA::RightY},
++    {SDL_CONTROLLER_AXIS_TRIGGERLEFT, GA::LeftTrigger}, {SDL_CONTROLLER_AXIS_TRIGGERRIGHT, GA::RightTrigger}};
++constexpr struct { SDL_GameControllerButton sdl; GB game; } kButtons[] = {
++    {SDL_CONTROLLER_BUTTON_A, GB::South}, {SDL_CONTROLLER_BUTTON_B, GB::East}, {SDL_CONTROLLER_BUTTON_X, GB::West},
++    {SDL_CONTROLLER_BUTTON_Y, GB::North}, {SDL_CONTROLLER_BUTTON_BACK, GB::Back}, {SDL_CONTROLLER_BUTTON_START, GB::Start},
++    {SDL_CONTROLLER_BUTTON_LEFTSHOULDER, GB::LeftShoulder}, {SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, GB::RightShoulder},
++    {SDL_CONTROLLER_BUTTON_DPAD_UP, GB::Up}, {SDL_CONTROLLER_BUTTON_DPAD_DOWN, GB::Down},
++    {SDL_CONTROLLER_BUTTON_DPAD_LEFT, GB::Left}, {SDL_CONTROLLER_BUTTON_DPAD_RIGHT, GB::Right}};
++
++float AxisValue(SDL_GameControllerAxis a, Sint16 v) {
++    if (a == SDL_CONTROLLER_AXIS_TRIGGERLEFT || a == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) return v > 0 ? v / 32767.0f : 0.0f;
++    return v / (v < 0 ? 32768.0f : 32767.0f);
++}
++Key MapKey(SDL_Keycode k) {
++    switch (k) {
++    case SDLK_ESCAPE: return Key::Escape;
++    case SDLK_RETURN: case SDLK_KP_ENTER: return Key::Enter;
++    case SDLK_SPACE: return Key::Space;
++    case SDLK_BACKSPACE: return Key::Backspace;
++    case SDLK_LEFT: return Key::Left;
++    case SDLK_RIGHT: return Key::Right;
++    case SDLK_UP: return Key::Up;
++    case SDLK_DOWN: return Key::Down;
++    case SDLK_PAGEUP: return Key::PageUp;
++    case SDLK_PAGEDOWN: return Key::PageDown;
++    case SDLK_a: return Key::A;
++    case SDLK_p: return Key::P;
++    case SDLK_g: return Key::G;
++    case SDLK_h: return Key::H;
++    case SDLK_F2: return Key::F2;
++    case SDLK_F8: return Key::F8;
++    case SDLK_F10: case SDLK_PAUSE: return Key::F10;
++    default: return Key::Unknown;
++    }
++}
++
++// Aim over the game image instead of the window: the side bars are off screen (a shot there reloads).
++class MappedGuns final : public input::GunSource {
++public:
++    input::PointerGuns* inner = nullptr;
++    SDL_Window* window = nullptr;
++    input::ImageRect image;
++    bool mapped = false;
++    const char* Name() const override { return "mouse"; }
++    void BeginFrame() override { inner->BeginFrame(); }
++    input::PlayerState Player(int i) const override {
++        input::PlayerState ps = inner->Player(i);
++        if (!ps.connected || !mapped || !window) return ps;
++        int w = 1, h = 1;
++        SDL_GetWindowSize(window, &w, &h);
++        float gx, gy;
++        const bool in = input::WindowToImage(ps.x * w, ps.y * h, image, &gx, &gy);
++        ps.x = gx;
++        ps.y = gy;
++        ps.onScreen = ps.onScreen && in;
++        return ps;
++    }
++};
++
++#ifdef HOTD2_REFERENCE_D3D11
++// PC test build: HOTD2_PADTEST names a file of "<ms> button|axis|shot <index or file> [value]" lines, played on a virtual pad.
++struct PadTest {
++    struct Step { unsigned ms; char kind[8], arg[128]; int value; };
++    std::vector<Step> steps;
++    size_t at = 0;
++    Uint32 start = 0;
++    SDL_Joystick* joy = nullptr;
++    void Load() {
++        const char* path = getenv("HOTD2_PADTEST");
++        FILE* f = path ? fopen(path, "r") : nullptr;
++        if (!f) return;
++        for (Step s{}; fscanf(f, "%u %7s %127s %d", &s.ms, s.kind, s.arg, &s.value) == 4; s = {}) steps.push_back(s);
++        fclose(f);
++        const int index = SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER, 6, 15, 0);
++        if (index >= 0) joy = SDL_JoystickOpen(index);
++        start = SDL_GetTicks();
++        printf("pad test: %zu steps, joystick %s\n", steps.size(), joy ? "ok" : SDL_GetError());
++    }
++    void Run() {
++        for (; at < steps.size() && SDL_GetTicks() - start >= steps[at].ms; ++at) {
++            const Step& s = steps[at];
++            if (!strcmp(s.kind, "button")) SDL_JoystickSetVirtualButton(joy, atoi(s.arg), static_cast<Uint8>(s.value));
++            else if (!strcmp(s.kind, "axis")) SDL_JoystickSetVirtualAxis(joy, atoi(s.arg), static_cast<Sint16>(s.value));
++            else port::testShotPath = s.arg;
++        }
++    }
++};
++#endif
++}  // namespace
++
++struct Platform::Impl {
++#ifdef HOTD2_REFERENCE_D3D11
++    PadTest padTest;
++#endif
++    Options opt;
++    SDL_Window* window = nullptr;
++    bool video = false, gamepad = false, cursor = true, active = true;
++    input::PointerGuns pointer;
++    input::Lightguns lightguns;
++    MappedGuns mapped;
++    input::GamepadGuns gamepads{&mapped};
++    struct Pad { SDL_JoystickID id = -1; SDL_GameController* dev = nullptr; bool rumbling = false; };
++    std::array<Pad, input::kMaxPlayers> pads{};
++    Uint64 last = 0;
++
++    int Slot(SDL_JoystickID id) const {
++        for (int i = 0; i < input::kMaxPlayers; ++i) if (pads[i].dev && pads[i].id == id) return i;
++        return -1;
++    }
++    void Open(int index) {
++        if (!SDL_IsGameController(index)) {
++            char guid[40] = {};
++            SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(index), guid, sizeof(guid));
++            const char* n = SDL_JoystickNameForIndex(index);
++            printf("joystick without a controller mapping: %s (%s)\n", n ? n : "?", guid);
++            return;
++        }
++        const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(index);
++        if (Slot(id) >= 0) return;
++        for (int s = 0; s < input::kMaxPlayers; ++s) {
++            if (pads[s].dev) continue;
++            SDL_GameController* d = SDL_GameControllerOpen(index);
++            if (!d) return;
++            pads[s] = {SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(d)), d, false};
++            gamepads.SetConnected(s, true);
++            const char* n = SDL_GameControllerName(d);
++            printf("controller %d: %s\n", s + 1, n ? n : "?");
++            return;
++        }
++    }
++    void Close(int s) {
++        if (pads[s].dev) SDL_GameControllerClose(pads[s].dev);
++        pads[s] = {};
++        gamepads.SetConnected(s, false);
++    }
++    void Norm(int x, int y, float* nx, float* ny) const {
++        int w = 1, h = 1;
++        SDL_GetWindowSize(window, &w, &h);
++        *nx = static_cast<float>(x) / std::max(w, 1);
++        *ny = static_cast<float>(y) / std::max(h, 1);
++    }
++};
++
++Platform::Platform() : impl_(std::make_unique<Impl>()) {}
++Platform::~Platform() {
++    Impl& m = *impl_;
++    for (int s = 0; s < input::kMaxPlayers; ++s) m.Close(s);
++    if (m.window) SDL_DestroyWindow(m.window);
++    if (m.gamepad) SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
++    if (m.video) SDL_QuitSubSystem(SDL_INIT_VIDEO);
++}
++
++bool Platform::Init(const Options& o, std::string* error) {
++    Impl& m = *impl_;
++    m.opt = o;
++    m.opt.input = Input::Mouse;
++    if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
++        if (error) *error = std::string("SDL_Init: ") + SDL_GetError();
++        return false;
++    }
++    m.video = true;
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
++    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
++    int w = o.width, h = o.height;
++    // Handhelds: one full-screen window of the panel's size. HOTD2_WINDOW=WxH opens a plain window instead (PC tests).
++    const char* win = getenv("HOTD2_WINDOW");
++    Uint32 flags = SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN;
++    if (o.window) {
++        SDL_DisplayMode mode;
++        if (win && sscanf(win, "%dx%d", &w, &h) == 2) {
++        } else if (SDL_GetDesktopDisplayMode(0, &mode) == 0 && mode.w > 0 && mode.h > 0) {
++            w = mode.w;
++            h = mode.h;
++            flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
++        }
++        flags &= ~SDL_WINDOW_HIDDEN;
++    }
++    // Best back buffer first; the renderer uses its own 24-bit target when the window's depth is too small.
++    static constexpr int configs[][5] = {{8, 8, 8, 8, 24}, {8, 8, 8, 0, 24}, {8, 8, 8, 8, 16}, {5, 6, 5, 0, 16}, {5, 6, 5, 0, 0}};
++    for (const auto& c : configs) {
++        SDL_GL_SetAttribute(SDL_GL_RED_SIZE, c[0]);
++        SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, c[1]);
++        SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, c[2]);
++        SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, c[3]);
++        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, c[4]);
++        SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
++        m.window = SDL_CreateWindow(o.title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h, flags);
++        if (!m.window) continue;
++        if (SDL_GLContext probe = SDL_GL_CreateContext(m.window)) { SDL_GL_DeleteContext(probe); break; }
++        SDL_DestroyWindow(m.window);
++        m.window = nullptr;
++    }
++    if (!m.window) {
++        if (error) *error = std::string("no OpenGL ES 3 window: ") + SDL_GetError();
++        return false;
++    }
++    printf("video: SDL driver %s, window %dx%d\n", SDL_GetCurrentVideoDriver(), w, h);
++    if (o.window && o.guns) {
++        SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
++        if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) == 0) {
++            m.gamepad = true;
++#ifdef HOTD2_REFERENCE_D3D11
++            m.padTest.Load();
++#endif
++            for (int i = 0; i < SDL_NumJoysticks(); ++i) m.Open(i);
++        } else fprintf(stderr, "controllers: %s\n", SDL_GetError());
++        m.mapped.inner = &m.pointer;
++        m.mapped.window = m.window;
++        m.pointer.pointerQuery = [&m](float* x, float* y) {
++            int px, py;
++            SDL_GetMouseState(&px, &py);
++            m.Norm(px, py, x, y);
++            return true;
++        };
++    }
++    m.last = SDL_GetPerformanceCounter();
++    return true;
++}
++bool Platform::ShowWindow(std::string*) { return true; }
++
++bool Platform::PollEvent(Event* e) {
++    Impl& m = *impl_;
++    if (!m.opt.window) return false;
++#ifdef HOTD2_REFERENCE_D3D11
++    m.padTest.Run();
++#endif
++    SDL_Event ev;
++    while (SDL_PollEvent(&ev)) {
++        *e = Event{};
++        switch (ev.type) {
++        case SDL_CONTROLLERDEVICEADDED: if (m.gamepad) m.Open(ev.cdevice.which); continue;
++        case SDL_CONTROLLERDEVICEREMOVED: { const int s = m.Slot(ev.cdevice.which); if (s >= 0) m.Close(s); continue; }
++        case SDL_CONTROLLERAXISMOTION: {
++            const int s = m.Slot(ev.caxis.which);
++            if (s >= 0) for (const auto& a : kAxes)
++                if (a.sdl == ev.caxis.axis) m.gamepads.SetAxis(s, a.game, AxisValue(a.sdl, ev.caxis.value));
++            continue;
++        }
++        case SDL_CONTROLLERBUTTONDOWN: case SDL_CONTROLLERBUTTONUP: {
++            const int s = m.Slot(ev.cbutton.which);
++            if (s >= 0) for (const auto& b : kButtons)
++                if (b.sdl == ev.cbutton.button) m.gamepads.SetButton(s, b.game, ev.cbutton.state == SDL_PRESSED);
++            continue;
++        }
++        case SDL_WINDOWEVENT:
++            if (ev.window.event == SDL_WINDOWEVENT_CLOSE) { e->type = Event::Type::Quit; return true; }
++            if (ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED || ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
++                const bool now = ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED;
++                if (now == m.active) continue;
++                m.active = now;
++                e->type = Event::Type::Focus;
++                e->active = now;
++                return true;
++            }
++            continue;
++        case SDL_QUIT: e->type = Event::Type::Quit; return true;
++        case SDL_KEYDOWN: case SDL_KEYUP: {
++            const SDL_Keysym& k = ev.key.keysym;
++            e->type = ev.type == SDL_KEYDOWN ? Event::Type::KeyDown : Event::Type::KeyUp;
++            e->key = MapKey(k.sym);
++            e->scanCode = static_cast<uint16_t>(k.scancode);
++            e->ch = k.sym >= 32 && k.sym < 127 ? static_cast<char>(k.sym) : 0;
++            e->shift = (k.mod & KMOD_SHIFT) != 0;
++            e->alt = (k.mod & KMOD_ALT) != 0;
++            e->repeat = ev.key.repeat != 0;
++            return true;
++        }
++        case SDL_TEXTINPUT: e->type = Event::Type::Text; e->text = ev.text.text; return true;
++        case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP: {
++            const bool down = ev.type == SDL_MOUSEBUTTONDOWN;
++            float nx, ny;
++            m.Norm(ev.button.x, ev.button.y, &nx, &ny);
++            m.pointer.OnButton(ev.button.which, ev.button.button, down, nx, ny);
++            e->type = down ? Event::Type::MouseDown : Event::Type::MouseUp;
++            e->button = ev.button.button;
++            e->x = static_cast<float>(ev.button.x);
++            e->y = static_cast<float>(ev.button.y);
++            return true;
++        }
++        case SDL_MOUSEMOTION: {
++            float nx, ny;
++            m.Norm(ev.motion.x, ev.motion.y, &nx, &ny);
++            m.pointer.OnMotion(ev.motion.which, nx, ny);
++            e->type = Event::Type::MouseMove;
++            e->x = static_cast<float>(ev.motion.x);
++            e->y = static_cast<float>(ev.motion.y);
++            return true;
++        }
++        case SDL_MOUSEWHEEL: e->type = Event::Type::MouseWheel; e->wheel = static_cast<float>(ev.wheel.y); return true;
++        default: continue;
++        }
++    }
++    const Uint64 now = SDL_GetPerformanceCounter();
++    m.gamepads.Update(static_cast<double>(now - m.last) / static_cast<double>(SDL_GetPerformanceFrequency()));
++    m.last = now;
++    return false;
++}
++
++void Platform::SetTextInput(bool on) {
++    if (!impl_->window || on == (SDL_IsTextInputActive() == SDL_TRUE)) return;
++    on ? SDL_StartTextInput() : SDL_StopTextInput();
++}
++double Platform::Seconds() const { return static_cast<double>(SDL_GetPerformanceCounter()) / static_cast<double>(SDL_GetPerformanceFrequency()); }
++void Platform::Delay(int ms) { SDL_Delay(static_cast<Uint32>(ms)); }
++input::GunSource* Platform::Guns() { return impl_->opt.window && impl_->opt.guns ? &impl_->gamepads : nullptr; }
++void Platform::ClientSize(int* w, int* h) const {
++    *w = impl_->opt.width;
++    *h = impl_->opt.height;
++    if (impl_->opt.window) SDL_GetWindowSize(impl_->window, w, h);
++}
++Input Platform::CurrentInput() const { return Input::Mouse; }
++bool Platform::SetInput(Input mode, std::string* error) {
++    if (mode == Input::Mouse) return true;
++    if (error) *error = "Not available on this device";
++    return false;
++}
++input::Lightguns& Platform::Lightguns() { return impl_->lightguns; }
++input::GamepadGuns& Platform::Controllers() { return impl_->gamepads; }
++bool Platform::RumbleGamepad(int slot, uint16_t low, uint16_t high, uint32_t ms) {
++    if (slot < 0 || slot >= input::kMaxPlayers || !impl_->pads[slot].dev) return false;
++    return SDL_GameControllerRumble(impl_->pads[slot].dev, low, high, ms) == 0;
++}
++void Platform::StopGamepadRumble() { for (int s = 0; s < input::kMaxPlayers; ++s) RumbleGamepad(s, 0, 0, 0); }
++bool Platform::SetCursorVisible(bool v) {
++    if (!impl_->opt.window) return false;
++    impl_->cursor = v;
++    SDL_ShowCursor(SDL_DISABLE);  // the game draws its own sights
++    return true;
++}
++bool Platform::CursorVisible() const { return impl_->cursor; }
++bool Platform::SetCursorConfined(bool on) {
++    if (!impl_->opt.window) return false;
++    SDL_SetWindowGrab(impl_->window, on ? SDL_TRUE : SDL_FALSE);
++    return true;
++}
++bool Platform::SetFullscreen(bool, bool) { return impl_->opt.window; }  // decided at start-up
++bool Platform::IsFullscreen() const { return impl_->opt.window; }
++std::vector<Platform::DisplayInfo> Platform::Displays() const {
++    DisplayInfo d;
++    d.name = "Display";
++    SDL_DisplayMode mode;
++    if (SDL_GetCurrentDisplayMode(0, &mode) == 0) { d.width = mode.w; d.height = mode.h; d.refresh = static_cast<float>(mode.refresh_rate); }
++    return {d};
++}
++bool Platform::MoveToDisplay(int i) { return i == 0; }
++bool Platform::SetWindowSize(int, int) { return true; }
++bool Platform::UsableDisplaySize(int* w, int* h) const { if (!impl_->opt.window) return false; SDL_GetWindowSize(impl_->window, w, h); return true; }
++void Platform::SetGameImage(const input::ImageRect& r) { impl_->mapped.image = r; impl_->mapped.mapped = true; }
++bool Platform::OpenReleasePage() { return false; }
++
++std::unique_ptr<port::GpuDevice> Platform::CreateGpu(Renderer r, int w, int h, bool, int sync, std::string* error) {
++    port::GpuDeviceDesc d;
++    d.width = w;
++    d.height = h;
++    d.offscreen = !impl_->opt.window;
++    d.syncInterval = sync;
++    d.nativeWindow = impl_->window;
++#ifdef HOTD2_REFERENCE_D3D11
++    if (r == Renderer::D3D11 && d.offscreen) { d.nativeWindow = nullptr; return port::CreateD3D11Device(d, error); }
++#endif
++    (void)r;
++    return port::CreateGlesDevice(d, error);
++}
++std::unique_ptr<port::AudioOutput> Platform::CreateAudio(Audio, const std::string& gameDir, std::string* error) {
++    auto out = port::CreateSdl2Audio();
++    if (out->Init(gameDir)) return out;
++    if (error) *error = std::string("audio: ") + SDL_GetError();
++    return nullptr;
++}
++
++// Uncompressed PNG (test captures only).
++bool Platform::SavePng(const std::string& path, const std::vector<uint8_t>& rgba, int w, int h) {
++    if (rgba.size() < static_cast<size_t>(w) * h * 4) return false;
++    std::vector<uint8_t> raw, z{0x78, 1}, out{137, 'P', 'N', 'G', 13, 10, 26, 10};
++    for (int y = 0; y < h; ++y) {
++        raw.push_back(0);
++        raw.insert(raw.end(), rgba.begin() + static_cast<size_t>(y) * w * 4, rgba.begin() + static_cast<size_t>(y + 1) * w * 4);
++    }
++    uint32_t a = 1, b = 0;
++    for (uint8_t c : raw) { a = (a + c) % 65521; b = (b + a) % 65521; }
++    for (size_t p = 0; p < raw.size(); p += 65535) {
++        const size_t n = std::min<size_t>(65535, raw.size() - p);
++        for (int v : {p + n == raw.size() ? 1 : 0, static_cast<int>(n & 255), static_cast<int>(n >> 8), static_cast<int>(~n & 255), static_cast<int>(~n >> 8 & 255)})
++            z.push_back(static_cast<uint8_t>(v));
++        z.insert(z.end(), raw.begin() + p, raw.begin() + p + n);
++    }
++    const auto be = [](std::vector<uint8_t>& v, uint32_t x) { for (int s = 24; s >= 0; s -= 8) v.push_back(static_cast<uint8_t>(x >> s)); };
++    be(z, b << 16 | a);
++    const auto chunk = [&](const char* type, const std::vector<uint8_t>& d) {
++        be(out, static_cast<uint32_t>(d.size()));
++        const size_t s = out.size();
++        out.insert(out.end(), type, type + 4);
++        out.insert(out.end(), d.begin(), d.end());
++        uint32_t c = ~0u;
++        for (size_t i = s; i < out.size(); ++i) { c ^= out[i]; for (int k = 0; k < 8; ++k) c = c >> 1 ^ (c & 1 ? 0xEDB88320u : 0); }
++        be(out, ~c);
++    };
++    std::vector<uint8_t> ihdr;
++    be(ihdr, w);
++    be(ihdr, h);
++    for (int v : {8, 6, 0, 0, 0}) ihdr.push_back(static_cast<uint8_t>(v));
++    chunk("IHDR", ihdr);
++    chunk("IDAT", z);
++    chunk("IEND", {});
++    FILE* f = fopen(path.c_str(), "wb");
++    if (!f) return false;
++    const bool ok = fwrite(out.data(), 1, out.size(), f) == out.size();
++    return fclose(f) == 0 && ok;
++}
++}  // namespace platform
+diff --git a/src/port/platform/vsync_pacer.h b/src/port/platform/vsync_pacer.h
+new file mode 100644
+index 0000000..78fe4e1
+--- /dev/null
++++ b/src/port/platform/vsync_pacer.h
+@@ -0,0 +1,49 @@
++#pragma once
++
++// Locks the 60 Hz game clock to a display of about 60 Hz: one game frame per presented frame, instead of two clocks that
++// drift past each other and now and then show a game frame twice or skip one. A late present adds the missing game
++// frames. If presents turn out not to wait for the display, the pacer steps aside for the wall clock for good.
++
++#include <algorithm>
++#include <cmath>
++
++#include "platform/fixed_clock.h"
++
++namespace platform {
++
++class VsyncPacer {
++public:
++    bool Locked() const { return locked_; }
++    void Reset() { locked_ = false; good_ = 0; last_ = -1; }
++    int Advance(FixedClock& clock, double now, bool vsync, long long presented) {
++        if (!vsync || broken_) { locked_ = false; return clock.Advance(now); }
++        const bool isNew = presented != presented_;
++        const double dt = last_ < 0 ? 0 : now - last_;
++        if (isNew) { presented_ = presented; last_ = now; }
++        if (!locked_) {
++            if (isNew) good_ = std::abs(dt - kFrame) < 0.004 ? good_ + 1 : 0;
++            if (good_ >= 20) { locked_ = true; error_ = 0; }
++            return clock.Advance(now);
++        }
++        if (!isNew) {
++            if (dt > 0.1) { Reset(); clock.Reset(now); }  // nothing is being presented
++            return 0;
++        }
++        clock.Reset(now);
++        if (dt > 0.25) { Reset(); return 1; }
++        int steps = 1;
++        for (error_ += dt - kFrame; error_ > 1.2 * kFrame && steps < 4; error_ -= kFrame) ++steps;
++        if (error_ < -4 * kFrame) { broken_ = true; Reset(); }  // the swaps do not wait for the display
++        error_ = std::min(error_, 2 * kFrame) * 0.98;
++        return steps;
++    }
++
++private:
++    static constexpr double kFrame = 1.0 / 60;
++    bool locked_ = false, broken_ = false;
++    int good_ = 0;
++    long long presented_ = 0;
++    double last_ = -1, error_ = 0;
++};
++
++}  // namespace platform
+diff --git a/src/port/play/pack_preview.cpp b/src/port/play/pack_preview.cpp
+index d4d277b..bc1b03b 100644
+--- a/src/port/play/pack_preview.cpp
++++ b/src/port/play/pack_preview.cpp
+@@ -34,7 +34,7 @@ std::string Label(std::string s) {
+ }
+ std::string Identity(const fs::path& path) {
+     auto s = path.lexically_normal().generic_string();
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     s = Lower(std::move(s));
+ #endif
+     return s;
+diff --git a/src/port/play/reconstruction_fallback.h b/src/port/play/reconstruction_fallback.h
+index 6c682be..215f793 100644
+--- a/src/port/play/reconstruction_fallback.h
++++ b/src/port/play/reconstruction_fallback.h
+@@ -2,7 +2,7 @@
+ 
+ #include "port/render/native_d3d12_interop.h"
+ 
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+ namespace play {
+ struct ReconstructionFallbackResult {
+     bool detached = false, outputRestored = false;
+diff --git a/src/port/play/score_submission_offline.cpp b/src/port/play/score_submission_offline.cpp
+new file mode 100644
+index 0000000..69644b9
+--- /dev/null
++++ b/src/port/play/score_submission_offline.cpp
+@@ -0,0 +1,8 @@
++// Handheld build: runs are never uploaded or queued; the game's local rankings are unaffected.
++#include "play/score_submission_queue.h"
++namespace play {
++ScoreSubmissionQueue::~ScoreSubmissionQueue() = default;
++bool ScoreSubmissionQueue::Load(const std::string&) { return true; }
++bool ScoreSubmissionQueue::Enqueue(const port::net::LeaderboardSubmission&) { return false; }
++void ScoreSubmissionQueue::Tick(port::net::LeaderboardClient&, Clock::time_point) {}
++}
+diff --git a/src/port/play/score_submission_queue.cpp b/src/port/play/score_submission_queue.cpp
+index b9d572b..af3ebf7 100644
+--- a/src/port/play/score_submission_queue.cpp
++++ b/src/port/play/score_submission_queue.cpp
+@@ -8,7 +8,7 @@
+ #include <set>
+ #include <vector>
+ 
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+ #define NOMINMAX
+ #include <windows.h>
+ #else
+@@ -37,7 +37,7 @@ uint64_t Checksum(const std::vector<uint8_t>& bytes,size_t count) {
+ bool WriteAtomically(const std::string& path,const std::vector<uint8_t>& bytes) {
+     const auto destination=std::filesystem::path(path),temp=std::filesystem::path(path+".tmp");
+     bool ok=false;
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     const HANDLE file=CreateFileW(temp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+     if(file==INVALID_HANDLE_VALUE)return false;
+     DWORD written=0;
+@@ -65,7 +65,7 @@ bool WriteAtomically(const std::string& path,const std::vector<uint8_t>& bytes)
+ 
+ ScoreSubmissionQueue::~ScoreSubmissionQueue() {
+     if(lease_==-1)return;
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     CloseHandle(reinterpret_cast<HANDLE>(lease_));
+ #else
+     close(static_cast<int>(lease_));
+@@ -80,7 +80,7 @@ bool ScoreSubmissionQueue::Load(const std::string& path) {
+     path_=path;writable_=false;failures_=0;nextAttempt_=nextSave_={};
+     if(path.empty()){SetStatus("SCORE QUEUE PATH IS NOT CONFIGURED");return false;}
+     const auto lockPath=std::filesystem::path(path+".lock");
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     const HANDLE lease=CreateFileW(lockPath.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+     if(lease!=INVALID_HANDLE_VALUE)lease_=reinterpret_cast<intptr_t>(lease);
+ #else
+diff --git a/src/port/render/asset_store.cpp b/src/port/render/asset_store.cpp
+index 205acf9..cf9b724 100644
+--- a/src/port/render/asset_store.cpp
++++ b/src/port/render/asset_store.cpp
+@@ -1,3 +1,11 @@
++#ifdef __linux__
++#include <sys/resource.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
++#include "render/gles_texture.h"
++#include "render/hitch_stats.h"
++#include "game/file_bytes.h"
+ #include "asset_store.h"
+ 
+ #include <algorithm>
+@@ -231,7 +239,7 @@ std::vector<TexturePackInfo> DiscoverTexturePacks(const std::vector<std::filesys
+     auto consider = [&](const std::filesystem::path& path) {
+         auto info = InspectTexturePack(path);
+         std::string identity = info.path.generic_string();
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+         identity = LowerPackName(identity); // Windows pack paths are case-insensitive
+ #endif
+         if ((!info.textures && !info.frontScreens && !info.materialMaps && !info.hasManifest) || !seen.insert(identity).second) return;
+@@ -360,8 +368,14 @@ TexturePackInfo AssetStore::ActivePackInfo() const {
+ }
+ 
+ const std::vector<uint8_t>& AssetStore::File(const std::string& relPath) {
+-    auto it = files_.find(relPath);
+-    if (it != files_.end()) return it->second;
++    CachedFile* cached;
++    {
++        std::lock_guard<std::mutex> lk(filesMu_);
++        auto& slot = files_[relPath];
++        if (!slot) slot = std::make_unique<CachedFile>();
++        cached = slot.get();
++    }
++    std::call_once(cached->once, [&] {
+     std::vector<uint8_t> raw;
+     if (typing_) for (const auto& resource : typing_->Resources()) {
+         if ((resource.kind == 0 ? "pol/" : "tex/") + resource.name == relPath) {
+@@ -371,7 +385,7 @@ const std::vector<uint8_t>& AssetStore::File(const std::string& relPath) {
+     }
+     if (raw.empty()) {
+         std::ifstream f(dir_ / relPath, std::ios::binary);
+-        raw.assign(std::istreambuf_iterator<char>(f), {});
++        raw = game::ReadFileBytes(f);
+     }
+     std::vector<uint8_t> out = raw;
+     if (raw.size() >= 8) {
+@@ -383,7 +397,9 @@ const std::vector<uint8_t>& AssetStore::File(const std::string& relPath) {
+                 out = std::move(dec);
+         }
+     }
+-    return files_.emplace(relPath, std::move(out)).first->second;
++    cached->data = std::move(out);
++    });
++    return cached->data;
+ }
+ 
+ std::vector<game::Model> AssetStore::LoadPolFile(const std::string& name, int* failures) {
+@@ -400,6 +416,7 @@ std::vector<game::Model> AssetStore::LoadPolFile(const std::string& name, int* f
+ }
+ 
+ bool AssetStore::ModelById(uint32_t id, game::Model& out, std::string* polName) {
++    HitchTimer timer(hitch.model);
+     if (typing_) {
+         const int file = typing_->ModelFile(int(id));
+         const auto* resource = file < 0 ? nullptr : typing_->Resource(uint32_t(file), 0);
+@@ -561,6 +578,8 @@ const RgbaImage* AssetStore::ResolvedTexture(const TexRef& original) {
+     auto& variant = recoloredBloodTextures_[{bloodColor_, original.desc.id}];
+     if (!variant) {
+         variant = std::make_unique<RgbaImage>(*source);
++        variant->prepared[0].reset();
++        variant->prepared[1].reset();
+         RecolorBlood(*variant, bloodColor_);
+     }
+     return variant.get();
+@@ -628,17 +647,25 @@ AssetStore::~AssetStore() {
+ 
+ bool AssetStore::AssetDirSet() { return !AssetDir().empty(); }
+ 
++bool AssetStore::KeepBetweenScenes() const {
++    // The upload-ready copies are small (2 bytes per pixel): keep them over a mode change, up to a limit.
++    return prepareForGles && preparedBytes_ < (160u << 20);
++}
++
+ void AssetStore::ClearCache() {
+     {
+         std::lock_guard<std::mutex> lk(mu_);
+         stop_ = true;
+         queue_.clear();
++        fileQueue_.clear();
++        filesQueued_.clear();
+     }
+     cv_.notify_all();
+     for (auto& worker : workers_) worker.join();
+     workers_.clear();
+     queued_.clear(); inFlight_.clear(); ready_.clear();
+     recoloredBloodTextures_.clear();
++    preparedBytes_ = 0;
+     textures_.clear(); normalRoughness_.clear(); normalRoughnessMode_=-1; files_.clear();
+     refinementSelectionRead_=false;refinementModels_.clear();
+     if(naomi_)naomi_->ClearDecoded();
+@@ -647,14 +674,18 @@ void AssetStore::ClearCache() {
+ 
+ void AssetStore::PrefetchFile(int fileIndex) {
+     if(naomiGraphics_)return;
+-    if (AssetDir().empty()) return;
++    if (!PrefetchOn()) return;
+     for (const auto& [name, list] : byFile_)
+         if (!list.empty() && list[0].fileIndex == fileIndex) PrefetchTexName(name);
+ }
+ 
+ void AssetStore::PrefetchPolFile(const std::string& polName) {
+     if(naomiGraphics_)return;
+-    if (AssetDir().empty()) return;
++    if (!PrefetchOn()) return;
++    if (prepareForGles && !typing_) {  // unpack the models' file too
++        std::lock_guard<std::mutex> lk(mu_);
++        if (filesQueued_.insert("pol/" + polName).second) fileQueue_.push_back("pol/" + polName);
++    }
+     const std::string tex = TextureFileFor(polName);
+     if (!tex.empty()) PrefetchTexName(tex);
+ }
+@@ -677,19 +708,30 @@ void AssetStore::PrefetchTexName(const std::string& name) {
+     if (log && added) fprintf(stderr, "prefetch %s (%d of %d textures)\n", name.c_str(), added, static_cast<int>(list.size()));
+     if (workers_.empty()) {
+         const unsigned hw = std::thread::hardware_concurrency();
+-        const int n = static_cast<int>(std::min(4u, std::max(1u, hw > 1 ? hw - 1 : 1u)));
++        // the handheld keeps two of its four cores for the game, the driver and the sound
++        const int n = prepareForGles ? 2 : static_cast<int>(std::min(4u, std::max(1u, hw > 1 ? hw - 1 : 1u)));
+         for (int k = 0; k < n; ++k) workers_.emplace_back([this] { WorkerLoop(); });
+     }
+     cv_.notify_all();
+ }
+ 
+ void AssetStore::WorkerLoop() {
++#ifdef __linux__
++    setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);  // this thread only
++#endif
+     for (;;) {
+         TexRef r;
+         {
+             std::unique_lock<std::mutex> lk(mu_);
+-            cv_.wait(lk, [this] { return stop_ || !queue_.empty(); });
++            cv_.wait(lk, [this] { return stop_ || !queue_.empty() || !fileQueue_.empty(); });
+             if (stop_) return;
++            if (!fileQueue_.empty()) {
++                const std::string file = std::move(fileQueue_.front());
++                fileQueue_.pop_front();
++                lk.unlock();
++                File(file);
++                continue;
++            }
+             r = queue_.front();
+             queue_.pop_front();
+             const TexKey key(r.fileName, static_cast<uint32_t>(r.texIndex));
+@@ -697,6 +739,7 @@ void AssetStore::WorkerLoop() {
+             inFlight_.insert(key);
+         }
+         std::unique_ptr<RgbaImage> img = LoadOverride(r);
++        if (!img && prepareForGles && !typing_) img = DecodeOriginal(r);
+         {
+             std::lock_guard<std::mutex> lk(mu_);
+             const TexKey key(r.fileName, static_cast<uint32_t>(r.texIndex));
+@@ -726,7 +769,7 @@ std::vector<const RgbaImage*> AssetStore::DrainPrefetched(int max) {
+ 
+ std::unique_ptr<RgbaImage> AssetStore::TakePrefetched(const TexRef& r, bool* checked) {
+     *checked = false;
+-    if (AssetDir().empty() || workers_.empty()) return nullptr;
++    if (!PrefetchOn() || workers_.empty()) return nullptr;
+     const TexKey key(r.fileName, static_cast<uint32_t>(r.texIndex));
+     std::unique_lock<std::mutex> lk(mu_);
+     if (queued_.count(key)) {  // not started: decode it here, so a worker does not duplicate the work
+@@ -748,6 +791,7 @@ std::unique_ptr<RgbaImage> AssetStore::TakePrefetched(const TexRef& r, bool* che
+ }
+ 
+ std::unique_ptr<RgbaImage> AssetStore::Decode(const TexRef& r) {
++    HitchTimer timer(hitch.decode);
+     bool checked = false;
+     if (auto o = TakePrefetched(r, &checked)) return o;
+     if (!checked && !AssetDir().empty()) {
+@@ -758,6 +802,11 @@ std::unique_ptr<RgbaImage> AssetStore::Decode(const TexRef& r) {
+             return o;
+         }
+     }
++    if (prepareForGles) ++inlineDecodes_;
++    return DecodeOriginal(r);
++}
++
++std::unique_ptr<RgbaImage> AssetStore::DecodeOriginal(const TexRef& r) {
+     const auto* typingResource = typing_ ? typing_->Resource(uint32_t(r.fileIndex), 1) : nullptr;
+     if (!typingResource && !std::filesystem::exists(dir_ / "tex" / r.fileName)) return nullptr;
+     const std::vector<uint8_t>& data = File("tex/" + r.fileName);
+@@ -781,6 +830,12 @@ std::unique_ptr<RgbaImage> AssetStore::Decode(const TexRef& r) {
+     img->height = r.desc.height;
+     img->pixels.resize(texels.size() * 4);
+     if (!game::TexelsToRgba(texels.data(), texels.size(), game::PixelFormatOf(r.desc), img->pixels.data())) return nullptr;
++    if (prepareForGles) {
++        PrepareImage(*img);
++        preparedBytes_ += static_cast<size_t>(img->width) * img->height * (img->prepared[0] == img->prepared[1] ? 3 : 6);
++        // blood images are recoloured from their pixels
++        if (r.fileName != "scr_blood_red.bin" && !redBloodTextures_.count(r.desc.id)) std::vector<uint8_t>().swap(img->pixels);
++    }
+     return img;
+ }
+ 
+diff --git a/src/port/render/asset_store.h b/src/port/render/asset_store.h
+index 2653517..c419859 100644
+--- a/src/port/render/asset_store.h
++++ b/src/port/render/asset_store.h
+@@ -4,6 +4,7 @@
+ // descriptor tables, palette banks). Decoded files are cached.
+ 
+ #include <array>
++#include <atomic>
+ #include <condition_variable>
+ #include <cstdint>
+ #include <deque>
+@@ -25,12 +26,15 @@
+ 
+ namespace port {
+ 
++struct PreparedTexture;  // gles_texture.h
++
+ struct RgbaImage {
+     int width = 0, height = 0;
+     std::vector<uint8_t> pixels;  // RGBA8, rows in the game's stored order (v = 0 is row 0)
+     // The game's own size of this texture (descriptor / BMP header). It differs from width / height only for an
+     // asset-pack override (assets/asset_override.h); sprites and blits size their quads by it, UVs are normalized.
+     int logicalWidth = 0, logicalHeight = 0;  // 0 = same as width / height
++    std::shared_ptr<const PreparedTexture> prepared[2];  // upload-ready levels: plain / alpha-weighted mips (may be null)
+     int LogicalWidth() const { return logicalWidth ? logicalWidth : width; }
+     int LogicalHeight() const { return logicalHeight ? logicalHeight : height; }
+ };
+@@ -103,6 +107,8 @@ public:
+     // Stop old prefetch jobs and free decoded assets between scenes. Invalidates returned image/file pointers;
+     // the renderer must discard its cached models and texture handles before this call.
+     void ClearCache();
++    // Handheld build: whether the decoded assets may stay over a change of scene (the GPU copies are still dropped).
++    bool KeepBetweenScenes() const;
+ 
+     // Asset pack only: decode the pack's overrides of texture file fileIndex (index into 0x004D1410, the world's
+     // WorldHud::texFiles index) on worker threads, ahead of their first draw. play.exe calls it when the game loads the
+@@ -114,12 +120,15 @@ public:
+     void PrefetchPolFile(const std::string& polName);
+     // The same for a texture file by name (tex\<name>).
+     void PrefetchTexFile(const std::string& texName) {
+-        if (!AssetDirSet()) return;
++        if (!PrefetchOn()) return;
+         PrefetchTexName(texName);
+     }
+     // Up to max prefetched images, moved into the texture cache: the caller creates their GPU textures ahead of use
+     // (ModelRenderer::WarmTexture). Images without an override (nullptr results) are dropped on the way.
+     std::vector<const RgbaImage*> DrainPrefetched(int max);
++    // Handheld build: the prefetch also decodes the game's own textures (not only asset-pack overrides) and keeps just
++    // the upload-ready copy of an image. Set by the OpenGL ES device.
++    static inline bool prepareForGles = false;
+     // Statistics: overrides decoded on the calling (main) thread / by the prefetch.
+     int OverridesDecodedInline() const { return inlineDecodes_; }
+     int OverridesPrefetched() const { return prefetchDecodes_; }
+@@ -173,6 +182,7 @@ private:
+     };
+     using TexKey = std::pair<std::string, uint32_t>;  // texture file name, descriptor index
+     std::unique_ptr<RgbaImage> Decode(const TexRef& r);
++    std::unique_ptr<RgbaImage> DecodeOriginal(const TexRef& r);  // also run by the prefetch threads
+     const RgbaImage* ResolvedTexture(const TexRef& r);
+     const RgbaImage* NaomiTexture(const std::string& bank,uint32_t index,int logicalWidth=0,int logicalHeight=0);
+     std::map<uint32_t, TexRef> redBloodTextures_;
+@@ -185,6 +195,10 @@ private:
+     std::unique_ptr<RgbaImage> TakePrefetched(const TexRef& r, bool* checked);
+     void PrefetchTexName(const std::string& texName);
+     static bool AssetDirSet();
++    std::atomic<size_t> preparedBytes_{0};
++public:
++    static bool PrefetchOn() { return prepareForGles || AssetDirSet(); }
++private:
+     void WorkerLoop();
+ 
+     std::filesystem::path dir_;
+@@ -198,7 +212,9 @@ private:
+     uint64_t visualRevision_ = 0;
+     std::vector<std::array<uint16_t, 16>> banks_;
+     std::map<std::string, std::vector<TexRef>> byFile_;  // texture file name -> descriptors in index order
+-    std::map<std::string, std::vector<uint8_t>> files_;
++    struct CachedFile { std::once_flag once; std::vector<uint8_t> data; };
++    std::mutex filesMu_;
++    std::map<std::string, std::unique_ptr<CachedFile>> files_;
+     std::map<TexKey, std::unique_ptr<RgbaImage>> textures_;
+     std::map<TexKey, std::unique_ptr<RgbaImage>> normalRoughness_;
+     int normalRoughnessMode_ = -1;
+@@ -209,6 +225,8 @@ private:
+     std::mutex mu_;
+     std::condition_variable cv_;
+     std::deque<TexRef> queue_;
++    std::deque<std::string> fileQueue_;  // whole files to unpack ahead of use (relative paths)
++    std::set<std::string> filesQueued_;
+     std::set<TexKey> queued_, inFlight_;
+     std::map<TexKey, std::unique_ptr<RgbaImage>> ready_;
+     std::vector<std::thread> workers_;
+diff --git a/src/port/render/front_screens.cpp b/src/port/render/front_screens.cpp
+index c007490..df4dea4 100644
+--- a/src/port/render/front_screens.cpp
++++ b/src/port/render/front_screens.cpp
+@@ -1,3 +1,4 @@
++#include "game/file_bytes.h"
+ #include "render/front_screens.h"
+ 
+ #include <algorithm>
+@@ -88,8 +89,8 @@ void FrontScreens::SetModernMenu(bool on, bool renameChallenges) {
+ 
+ std::unique_ptr<RgbaImage> FrontScreens::Load(const std::string& name) {
+     std::unique_ptr<RgbaImage> img;
+-    std::ifstream f(dir_ + "\\" + name, std::ios::binary);
+-    std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), {});
++    std::ifstream f(GamePath(dir_, name), std::ios::binary);
++    std::vector<uint8_t> b = game::ReadFileBytes(f);
+     auto u32 = [&](size_t o) { return o + 4 <= b.size() ? static_cast<uint32_t>(b[o] | b[o + 1] << 8 | b[o + 2] << 16 | b[o + 3] << 24) : 0u; };
+     if (b.size() > 54 && b[0] == 'B' && b[1] == 'M') {
+         const uint32_t off = u32(10), hdr = u32(14), w = u32(18), comp = u32(30);
+diff --git a/src/port/render/gles_device.cpp b/src/port/render/gles_device.cpp
+new file mode 100644
+index 0000000..e812291
+--- /dev/null
++++ b/src/port/render/gles_device.cpp
+@@ -0,0 +1,765 @@
++// OpenGL ES 3.0 backend (see gles_device.h). Tuned for a tile-based Mali-G31:
++//  - frames whose size equals the image rectangle are drawn straight into the back buffer (no resolve / blit pass);
++//  - fixed shader variants, all linked at start-up, so nothing compiles during play; `discard` only where alpha-tested;
++//  - textures whose texels are exactly representable in 565 / 5551 / 4444 are stored in 16 bits (the game's own formats);
++//  - per-program uniform shadow copies and GL state caching keep the driver's CPU cost low.
++#include "gles_device.h"
++
++#include <SDL.h>
++#define SDL_USE_BUILTIN_OPENGL_DEFINITIONS 1
++#include <SDL_opengles2.h>
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++
++#include "asset_store.h"
++#include "platform/platform.h"
++#include "gles_texture.h"
++#include "hitch_stats.h"
++
++#ifndef GL_RGBA8
++#define GL_RGBA8 0x8058
++#endif
++#define HGL_DEPTH_COMPONENT24 0x81A6
++#define HGL_READ_FRAMEBUFFER 0x8CA8
++#define HGL_DRAW_FRAMEBUFFER 0x8CA9
++#define HGL_TEXTURE_MAX_LEVEL 0x813D
++#define HGL_DEPTH 0x1801
++#define HGL_COLOR 0x1800
++#define HGL_DEPTH_ATTACHMENT 0x8D00
++
++namespace port {
++#ifdef HOTD2_REFERENCE_D3D11
++std::string testShotPath;
++#endif
++namespace {
++
++#define GL_FUNCS(X) \
++    X(void, ActiveTexture, (GLenum)) X(void, AttachShader, (GLuint, GLuint)) \
++    X(void, BindAttribLocation, (GLuint, GLuint, const GLchar*)) X(void, BindBuffer, (GLenum, GLuint)) \
++    X(void, BindFramebuffer, (GLenum, GLuint)) X(void, BindRenderbuffer, (GLenum, GLuint)) \
++    X(void, BindTexture, (GLenum, GLuint)) X(void, BlendFuncSeparate, (GLenum, GLenum, GLenum, GLenum)) \
++    X(void, BufferData, (GLenum, GLsizeiptr, const void*, GLenum)) X(void, BufferSubData, (GLenum, GLintptr, GLsizeiptr, const void*)) \
++    X(GLenum, CheckFramebufferStatus, (GLenum)) X(void, Clear, (GLbitfield)) \
++    X(void, ClearColor, (GLfloat, GLfloat, GLfloat, GLfloat)) X(void, ClearDepthf, (GLfloat)) \
++    X(void, ColorMask, (GLboolean, GLboolean, GLboolean, GLboolean)) X(void, CompileShader, (GLuint)) \
++    X(GLuint, CreateProgram, (void)) X(GLuint, CreateShader, (GLenum)) X(void, CullFace, (GLenum)) \
++    X(void, DeleteBuffers, (GLsizei, const GLuint*)) X(void, DeleteFramebuffers, (GLsizei, const GLuint*)) \
++    X(void, DeleteProgram, (GLuint)) X(void, DeleteRenderbuffers, (GLsizei, const GLuint*)) X(void, DeleteShader, (GLuint)) \
++    X(void, DeleteTextures, (GLsizei, const GLuint*)) X(void, DepthFunc, (GLenum)) X(void, DepthMask, (GLboolean)) \
++    X(void, Disable, (GLenum)) X(void, DrawArrays, (GLenum, GLint, GLsizei)) X(void, Enable, (GLenum)) \
++    X(void, EnableVertexAttribArray, (GLuint)) X(void, FramebufferRenderbuffer, (GLenum, GLenum, GLenum, GLuint)) \
++    X(void, FramebufferTexture2D, (GLenum, GLenum, GLenum, GLuint, GLint)) X(void, FrontFace, (GLenum)) \
++    X(void, GenBuffers, (GLsizei, GLuint*)) X(void, GenFramebuffers, (GLsizei, GLuint*)) \
++    X(void, GenRenderbuffers, (GLsizei, GLuint*)) X(void, GenTextures, (GLsizei, GLuint*)) X(GLenum, GetError, (void)) \
++    X(void, GetIntegerv, (GLenum, GLint*)) X(void, GetProgramInfoLog, (GLuint, GLsizei, GLsizei*, GLchar*)) \
++    X(void, GetProgramiv, (GLuint, GLenum, GLint*)) X(void, GetShaderInfoLog, (GLuint, GLsizei, GLsizei*, GLchar*)) \
++    X(void, GetShaderiv, (GLuint, GLenum, GLint*)) X(const GLubyte*, GetString, (GLenum)) \
++    X(GLint, GetUniformLocation, (GLuint, const GLchar*)) X(void, LinkProgram, (GLuint)) X(void, PixelStorei, (GLenum, GLint)) \
++    X(void, ReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*)) \
++    X(void, RenderbufferStorage, (GLenum, GLenum, GLsizei, GLsizei)) \
++    X(void, ShaderSource, (GLuint, GLsizei, const GLchar* const*, const GLint*)) \
++    X(void, TexImage2D, (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*)) \
++    X(void, TexParameteri, (GLenum, GLenum, GLint)) X(void, Uniform1i, (GLint, GLint)) \
++    X(void, Uniform4fv, (GLint, GLsizei, const GLfloat*)) X(void, UniformMatrix4fv, (GLint, GLsizei, GLboolean, const GLfloat*)) \
++    X(void, UseProgram, (GLuint)) X(void, VertexAttribPointer, (GLuint, GLint, GLenum, GLboolean, GLsizei, const void*)) \
++    X(void, Viewport, (GLint, GLint, GLsizei, GLsizei)) \
++    X(void, BindVertexArray, (GLuint)) X(void, GenVertexArrays, (GLsizei, GLuint*)) X(void, DeleteVertexArrays, (GLsizei, const GLuint*)) \
++    X(void, GenSamplers, (GLsizei, GLuint*)) X(void, DeleteSamplers, (GLsizei, const GLuint*)) X(void, BindSampler, (GLuint, GLuint)) \
++    X(void, SamplerParameteri, (GLuint, GLenum, GLint)) X(void, InvalidateFramebuffer, (GLenum, GLsizei, const GLenum*))
++
++struct Gl {
++#define X(ret, name, args) ret(GL_APIENTRY* name) args = nullptr;
++    GL_FUNCS(X)
++#undef X
++    bool Load(std::string* error) {
++#define X(ret, name, args)                                                        \
++    name = reinterpret_cast<ret(GL_APIENTRY*) args>(SDL_GL_GetProcAddress("gl" #name)); \
++    if (!name) { if (error) *error = "missing OpenGL ES 3.0 function gl" #name; return false; }
++        GL_FUNCS(X)
++#undef X
++        return true;
++    }
++};
++
++// Variant bits of the model program.
++enum : int { kTex = 1, kAlphaTest = 2, kFog = 4, kLit = 8, kLocal = 16, kModelVariants = 32 };
++
++// Matrices are stored for row vectors; uploaded untransposed, GLSL sees the transpose, so M * v is the original v * M
++// and column k of a GLSL matrix is row k of the original.
++const char kModelVs[] = R"(
++layout(location=0) in highp vec3 a_pos;
++layout(location=1) in highp vec3 a_nrm;
++layout(location=2) in highp vec2 a_uv;
++uniform highp mat4 u_world;
++uniform highp mat4 u_m0;     // model -> camera (split) or model -> world
++uniform highp mat4 u_m1;     // projection (split) or view-projection
++uniform highp vec4 u_diffuse;
++#ifdef LIT
++uniform highp vec4 u_lit[8]; // litDir, litDiffuse, litAmbient, localCount, matSpecular, litSpecular, eyePos, -
++out mediump vec3 v_spec;
++#endif
++#ifdef LOCAL
++uniform highp vec4 u_local[40];
++#endif
++#ifdef FOG
++uniform highp vec4 u_fog;
++out highp float v_fog;
++#endif
++#ifdef TEX
++out highp vec2 v_uv;
++#endif
++out mediump vec4 v_col;
++void main() {
++    highp vec4 p = u_m1 * (u_m0 * vec4(a_pos, 1.0));
++    gl_Position = vec4(p.xy, 2.0 * p.z - p.w, p.w);
++#ifdef TEX
++    v_uv = a_uv;
++#endif
++#ifdef FOG
++    v_fog = (u_fog.y - p.w) / (u_fog.y - u_fog.x);
++#endif
++    v_col = u_diffuse;
++#ifdef LIT
++    highp vec3 wp = (u_world * vec4(a_pos, 1.0)).xyz;
++    highp mat3 m = mat3(u_world);
++    highp vec3 wn = m * a_nrm;
++    highp vec3 n = wn;
++    if (u_lit[3].y > 1.5) {
++        highp vec3 c0 = cross(m[1], m[2]), c1 = cross(m[2], m[0]), c2 = cross(m[0], m[1]);
++        highp float det = dot(m[0], c0);
++        n = (a_nrm.x * c0 + a_nrm.y * c1 + a_nrm.z * c2) / det;
++    } else if (u_lit[3].y <= 0.5) {
++        n = wn * inversesqrt(max(dot(wn, wn), 1e-20));
++    }
++    highp vec3 c = u_lit[2].rgb * u_diffuse.rgb * u_lit[1].w;
++    highp float ndl = dot(n, u_lit[0].xyz);
++    c += u_lit[1].rgb * u_diffuse.rgb * max(0.0, ndl);
++    v_spec = vec3(0.0);
++    if (u_lit[4].w > 0.0 && ndl > 0.0) {
++        highp vec3 h = normalize(normalize(u_lit[6].xyz - wp) + u_lit[0].xyz);
++        highp vec3 sn = u_lit[3].w > 0.5 ? normalize(n) : n;
++        highp float s = clamp(dot(sn, h), 0.0, 1.0);
++        v_spec = s > 0.0 ? clamp(u_lit[4].rgb * u_lit[5].rgb * pow(s, u_lit[4].w), 0.0, 1.0) : vec3(0.0);
++    }
++#ifdef LOCAL
++    int count = int(u_lit[3].x);
++    for (int k = 0; k < count; ++k) {
++        highp vec4 p0 = u_local[k * 5], p1 = u_local[k * 5 + 1], p2 = u_local[k * 5 + 2], p3 = u_local[k * 5 + 3], p4 = u_local[k * 5 + 4];
++        highp vec3 l = p0.xyz - wp;
++        highp float d = length(l);
++        if (d > p0.w) continue;
++        l /= max(d, 1e-6);
++        highp float att = 1.0 / max(p3.x + p3.y * d + p3.z * d * d, 1e-6);
++        highp float spot = 1.0;
++        if (p2.w > 1.5) {
++            highp float rho = dot(-l, normalize(p1.xyz));
++            if (rho <= p4.x) spot = rho <= p4.y ? 0.0 : pow(clamp((rho - p4.y) / max(p4.x - p4.y, 1e-6), 0.0, 1.0), p1.w);
++        }
++        c += p2.rgb * u_diffuse.rgb * max(0.0, dot(n, l)) * att * spot;
++    }
++#endif
++    v_col.rgb = clamp(c, 0.0, 1.0);
++#endif
++}
++)";
++
++const char kModelFs[] = R"(
++precision mediump float;
++#ifdef TEX
++uniform lowp sampler2D u_tex;
++in highp vec2 v_uv;
++#endif
++uniform mediump vec4 u_alpha;  // x: alpha-test threshold, y: 1 = texture alpha only
++#ifdef LIT
++in mediump vec3 v_spec;
++#endif
++#ifdef FOG
++uniform mediump vec4 u_fogColor;
++in highp float v_fog;
++#endif
++in mediump vec4 v_col;
++out mediump vec4 o_col;
++void main() {
++    vec4 c = v_col;
++#ifdef TEX
++    vec4 t = texture(u_tex, v_uv);
++    c.rgb *= t.rgb;
++    c.a = u_alpha.y > 0.5 ? t.a : t.a * c.a;
++#endif
++#ifdef ATEST
++    if (c.a < u_alpha.x) discard;
++#endif
++#ifdef LIT
++    c.rgb = min(c.rgb + v_spec, 1.0);
++#endif
++#ifdef FOG
++    c.rgb = mix(u_fogColor.rgb, c.rgb, clamp(v_fog, 0.0, 1.0));
++#endif
++    o_col = c;
++}
++)";
++
++const char kSpriteVs[] = R"(
++layout(location=0) in highp vec4 a_pos;
++layout(location=1) in mediump vec4 a_col;
++layout(location=2) in highp vec2 a_uv;
++out highp vec2 v_uv;
++out mediump vec4 v_col;
++void main() {
++    highp float w = 1.0 / a_pos.w;
++    highp float x = (a_pos.x + 0.5) / 320.0 - 1.0;
++    highp float y = 1.0 - (a_pos.y + 0.5) / 240.0;
++    gl_Position = vec4(x * w, y * w, (1.0 - 2.0 * a_pos.z) * w, w);
++    v_col = a_col.zyxw;
++    v_uv = a_uv;
++}
++)";
++
++const char kSpriteFs[] = R"(
++precision mediump float;
++#ifdef TEX
++uniform lowp sampler2D u_tex;
++#endif
++uniform mediump vec4 u_alpha;
++in highp vec2 v_uv;
++in mediump vec4 v_col;
++out mediump vec4 o_col;
++void main() {
++    vec4 c = v_col;
++#ifdef TEX
++    c *= texture(u_tex, v_uv);
++#endif
++#ifdef ATEST
++    if (c.a < u_alpha.x) discard;
++#endif
++    o_col = c;
++}
++)";
++
++const char kPresentVs[] = R"(
++out highp vec2 v_uv;
++void main() {
++    highp vec2 p = vec2((gl_VertexID & 1) << 2, (gl_VertexID & 2) << 1);
++    v_uv = p * 0.5;
++    gl_Position = vec4(p - 1.0, 0.0, 1.0);
++}
++)";
++// Sharp bilinear with a linear sampler: crisp texels, only their edges blended.
++const char kPresentFs[] = R"(
++precision highp float;
++uniform mediump sampler2D u_tex;
++uniform highp vec4 u_size;  // source w, h, destination / source scale x, y
++in highp vec2 v_uv;
++out mediump vec4 o_col;
++void main() {
++    vec2 t = v_uv * u_size.xy;
++    vec2 scale = max(u_size.zw, vec2(1.0));
++    vec2 f = fract(t);
++    vec2 region = 0.5 - 0.5 / scale;
++    vec2 cd = f - 0.5;
++    vec2 g = (cd - clamp(cd, -region, region)) * scale + 0.5;
++    o_col = vec4(texture(u_tex, (floor(t) + g) / u_size.xy).rgb, 1.0);
++}
++)";
++
++GLenum Blend(uint8_t b, bool alpha) {
++    switch (b) {
++    case 1: return GL_ZERO;
++    case 3: return alpha ? GL_SRC_ALPHA : GL_SRC_COLOR;
++    case 4: return alpha ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE_MINUS_SRC_COLOR;
++    case 5: return GL_SRC_ALPHA;
++    case 6: return GL_ONE_MINUS_SRC_ALPHA;
++    case 7: return GL_DST_ALPHA;
++    case 8: return GL_ONE_MINUS_DST_ALPHA;
++    case 9: return alpha ? GL_DST_ALPHA : GL_DST_COLOR;
++    case 10: return alpha ? GL_ONE_MINUS_DST_ALPHA : GL_ONE_MINUS_DST_COLOR;
++    default: return GL_ONE;
++    }
++}
++GLenum Address(uint8_t a) { return a == 3 ? GL_CLAMP_TO_EDGE : a == 2 ? GL_MIRRORED_REPEAT : GL_REPEAT; }
++
++// 0: RGBA8, else the exact 16-bit GL type. Exactness is required, so level zero is always lossless.
++class GlesDevice final : public GpuDevice {
++public:
++    ~GlesDevice() override {
++        if (!context_) return;
++        if (ready_) {
++            ClearTextures();
++            DestroyTarget(scene_);
++            DestroyTarget(capture_);
++            for (auto& p : model_) if (p.id) gl.DeleteProgram(p.id);
++            for (auto& p : sprite_) if (p.id) gl.DeleteProgram(p.id);
++            if (present_.id) gl.DeleteProgram(present_.id);
++            for (auto& s : samplers_) gl.DeleteSamplers(1, &s.second);
++            gl.DeleteBuffers(3, vbo_);
++            gl.DeleteVertexArrays(4, vao_);
++        }
++        SDL_GL_DeleteContext(context_);
++    }
++
++    bool Init(const GpuDeviceDesc& d, std::string* error) {
++        window_ = static_cast<SDL_Window*>(d.nativeWindow);
++        offscreen_ = d.offscreen;
++        width_ = d.width;
++        height_ = d.height;
++        context_ = SDL_GL_CreateContext(window_);
++        if (!context_) { if (error) *error = std::string("OpenGL ES 3 context: ") + SDL_GetError(); return false; }
++        SDL_GL_MakeCurrent(window_, context_);
++        if (!gl.Load(error)) return false;
++        const auto str = [&](GLenum e) { const auto* s = gl.GetString(e); return s ? reinterpret_cast<const char*>(s) : "?"; };
++        gl.GetIntegerv(GL_DEPTH_BITS, &windowDepthBits_);
++        gl.GetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTexture_);
++        name_ = std::string("gles3 (") + str(GL_RENDERER) + ")";
++        printf("GPU: %s | %s | %s | window depth %d\n", str(GL_VENDOR), str(GL_RENDERER), str(GL_VERSION), windowDepthBits_);
++        gl.GenBuffers(3, vbo_);
++        gl.GenVertexArrays(4, vao_);
++        for (int i = 0; i < 3; ++i) {
++            gl.BindVertexArray(vao_[i]);
++            gl.BindBuffer(GL_ARRAY_BUFFER, vbo_[i]);
++            const bool sprite = i == 2;
++            const GLsizei stride = sprite ? sizeof(game::TLVertex) : sizeof(game::ModelVertex);
++            for (GLuint a = 0; a < 3; ++a) gl.EnableVertexAttribArray(a);
++            gl.VertexAttribPointer(0, sprite ? 4 : 3, GL_FLOAT, GL_FALSE, stride, nullptr);
++            if (sprite) gl.VertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, reinterpret_cast<void*>(offsetof(game::TLVertex, diffuse)));
++            else gl.VertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(game::ModelVertex, normal)));
++            gl.VertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride,
++                reinterpret_cast<void*>(sprite ? offsetof(game::TLVertex, u) : offsetof(game::ModelVertex, uv)));
++        }
++        for (int v = 0; v < kModelVariants; ++v) {
++            if ((v & kLocal) && !(v & kLit)) continue;
++            std::string defs;
++            if (v & kTex) defs += "#define TEX\n";
++            if (v & kAlphaTest) defs += "#define ATEST\n";
++            if (v & kFog) defs += "#define FOG\n";
++            if (v & kLit) defs += "#define LIT\n";
++            if (v & kLocal) defs += "#define LOCAL\n";
++            if (!Link(model_[v], defs, kModelVs, kModelFs, error)) return false;
++        }
++        for (int v = 0; v < 4; ++v)
++            if (!Link(sprite_[v], std::string(v & kTex ? "#define TEX\n" : "") + (v & kAlphaTest ? "#define ATEST\n" : ""), kSpriteVs, kSpriteFs, error)) return false;
++        if (!Link(present_, "", kPresentVs, kPresentFs, error)) return false;
++        gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
++        gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
++        gl.FrontFace(GL_CW);
++        ready_ = true;
++        AssetStore::prepareForGles = true;
++        SDL_GL_SetSwapInterval(d.syncInterval);
++        // Force the off-screen path for debugging / drivers with a broken back buffer.
++        const char* direct = getenv("HOTD2_DIRECT");
++        directAllowed_ = !direct || *direct != '0';
++        return !gl.GetError() || (error && (*error = "OpenGL ES initialisation error", false));
++    }
++
++    const char* Name() const override { return name_.c_str(); }
++
++    GpuTexture CreateTexture(const RgbaImage& img, bool alphaWeighted) override {
++        HitchTimer timer(hitch.upload);
++        if (img.width <= 0 || img.height <= 0 || img.width > maxTexture_ || img.height > maxTexture_) return 0;
++        std::shared_ptr<const PreparedTexture> prepared = img.prepared[alphaWeighted];
++        if (!prepared) {
++            if (img.pixels.size() < static_cast<size_t>(img.width) * img.height * 4) return 0;
++            prepared = PrepareTexture(img, alphaWeighted);
++        }
++        GLuint t = 0;
++        gl.GenTextures(1, &t);
++        gl.BindTexture(GL_TEXTURE_2D, t);
++        boundTexture_ = t;
++        static constexpr GLenum types[] = {GL_UNSIGNED_BYTE, GL_UNSIGNED_SHORT_5_6_5, GL_UNSIGNED_SHORT_5_5_5_1, GL_UNSIGNED_SHORT_4_4_4_4};
++        const GLenum format = prepared->layout == 1 ? GL_RGB : GL_RGBA;
++        for (size_t i = 0; i < prepared->levels.size(); ++i) {
++            const auto& m = prepared->levels[i];
++            gl.TexImage2D(GL_TEXTURE_2D, static_cast<GLint>(i), prepared->layout ? static_cast<GLint>(format) : GL_RGBA8, m.width, m.height, 0,
++                          format, types[prepared->layout], m.data.data());
++        }
++        gl.TexParameteri(GL_TEXTURE_2D, HGL_TEXTURE_MAX_LEVEL, static_cast<GLint>(prepared->levels.size()) - 1);
++        textures_.push_back(t);
++        return t;
++    }
++    void ClearTextures() override {
++        if (!textures_.empty()) gl.DeleteTextures(static_cast<GLsizei>(textures_.size()), textures_.data());
++        textures_.clear();
++        boundTexture_ = 0;
++    }
++
++    void SetStaticVertices(const game::ModelVertex* v, size_t count) override {
++        // The model cache only appends between resets (a reset sends an empty pool first): upload the new tail.
++        HitchTimer timer(hitch.vertices);
++        const size_t bytes = count * sizeof(*v);
++        gl.BindBuffer(GL_ARRAY_BUFFER, vbo_[0]);
++        const bool append = bytes <= staticCapacity_ && staticBytes_ && bytes >= staticBytes_;
++        if (append) {
++            if (bytes > staticBytes_)
++                gl.BufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(staticBytes_), static_cast<GLsizeiptr>(bytes - staticBytes_),
++                                 reinterpret_cast<const uint8_t*>(v) + staticBytes_);
++        } else {
++            staticCapacity_ = std::max<size_t>(bytes + bytes / 2, 8u << 20);
++            gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(staticCapacity_), nullptr, GL_STATIC_DRAW);
++            if (bytes) gl.BufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(bytes), v);
++        }
++        staticBytes_ = bytes;
++    }
++    void SetDynamicVertices(const game::ModelVertex* v, size_t count) override { Stream(1, v, count * sizeof(*v)); }
++    void SetSpriteVertices(const game::TLVertex* v, size_t count) override { Stream(2, v, count * sizeof(*v)); }
++
++    bool BeginFrame(const float clear[4]) override {
++        int ww = 0, wh = 0;
++        SDL_GL_GetDrawableSize(window_, &ww, &wh);
++        const bool rect = params_.w > 0 && params_.h > 0;
++        const int iw = rect ? params_.w : ww, ih = rect ? params_.h : wh;
++        direct_ = directAllowed_ && !offscreen_ && windowDepthBits_ >= 24 && iw == width_ && ih == height_ && params_.crt == 0;
++        if (!direct_ && !EnsureTarget(scene_, width_, height_, true)) return false;
++        gl.BindFramebuffer(GL_FRAMEBUFFER, direct_ ? 0 : scene_.fbo);
++        originX_ = direct_ && rect ? params_.x : 0;
++        originY_ = direct_ && rect ? wh - params_.y - params_.h : 0;
++        ResetState();
++        gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++        gl.ClearColor(clear[0], clear[1], clear[2], clear[3]);
++        gl.ClearDepthf(0.0f);
++        gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++        return true;
++    }
++
++    void Submit(const GpuDrawList& list) override {
++        gl.Viewport(originX_, originY_, list.width, list.height);
++        for (const GpuDraw& d : list.draws) {
++            if (!d.count || d.pipeline == GpuDraw::Pipeline::NaomiPrelit) continue;
++            const bool sprite = d.pipeline == GpuDraw::Pipeline::Sprite;
++            ApplyState(d.state, sprite);
++            const int stream = d.stream == GpuDraw::Stream::Static ? 0 : d.stream == GpuDraw::Stream::Dynamic ? 1 : 2;
++            if (stream != vaoBound_) { gl.BindVertexArray(vao_[stream]); vaoBound_ = stream; }
++            bool textured;
++            if (sprite) {
++                const SpriteConstants& c = list.sprite[d.constants];
++                textured = c.screen[3] > 0.5f && d.texture;
++                Program& p = sprite_[(textured ? kTex : 0) | (c.screen[2] >= 0 ? kAlphaTest : 0)];
++                Use(p);
++                const float alpha[4] = {c.screen[2], 0, 0, 0};
++                Set4(p, kAlpha, alpha, 1);
++            } else {
++                textured = UseModel(list.model[d.constants], d.texture != 0);
++            }
++            if (textured) {
++                const GLuint t = static_cast<GLuint>(d.texture);
++                if (t != boundTexture_) { gl.BindTexture(GL_TEXTURE_2D, t); boundTexture_ = t; }
++                const GLuint s = Sampler(d.state);
++                if (s != boundSampler_) { gl.BindSampler(0, s); boundSampler_ = s; }
++            }
++            gl.DrawArrays(sprite ? GL_TRIANGLE_STRIP : GL_TRIANGLES, static_cast<GLint>(d.first), static_cast<GLsizei>(d.count));
++        }
++    }
++
++    void EndFrame() override {
++        if (offscreen_) return;
++        if (direct_) {
++            const GLenum depth = HGL_DEPTH;
++            gl.InvalidateFramebuffer(GL_FRAMEBUFFER, 1, &depth);
++            // A display layer may honour alpha: leave the back buffer opaque.
++            gl.ColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
++            gl.ClearColor(0, 0, 0, 1);
++            gl.Clear(GL_COLOR_BUFFER_BIT);
++            gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++        } else {
++            const GLenum depth = HGL_DEPTH_ATTACHMENT;
++            gl.InvalidateFramebuffer(GL_FRAMEBUFFER, 1, &depth);
++            int ww = 0, wh = 0;
++            SDL_GL_GetDrawableSize(window_, &ww, &wh);
++            const bool rect = params_.w > 0 && params_.h > 0;
++            if (rect) DrawPresent(0, params_.x, wh - params_.y - params_.h, params_.w, params_.h);
++            else DrawPresent(0, 0, 0, ww, wh);
++        }
++#ifdef HOTD2_REFERENCE_D3D11
++        if (!testShotPath.empty()) {
++            int w = 0, h = 0;
++            SDL_GL_GetDrawableSize(window_, &w, &h);
++            std::vector<uint8_t> px;
++            gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
++            if (Read(w, h, &px)) platform::Platform::SavePng(testShotPath, px, w, h);
++            testShotPath.clear();
++        }
++#endif
++        HitchTimer timer(hitch.swap), total(swapTotalMs);
++        SDL_GL_SwapWindow(window_);
++    }
++
++    bool ReadPixels(std::vector<uint8_t>* rgba) override {
++        if (!offscreen_ || !scene_.fbo) return false;
++        gl.BindFramebuffer(GL_FRAMEBUFFER, scene_.fbo);
++        return Read(width_, height_, rgba);
++    }
++    bool ReadPresentation(int w, int h, std::vector<uint8_t>* rgba) override {
++        if (!offscreen_ || w < 1 || h < 1 || w > maxTexture_ || h > maxTexture_ || !EnsureTarget(capture_, w, h, false)) return false;
++        DrawPresent(capture_.fbo, 0, 0, w, h);
++        return Read(w, h, rgba);
++    }
++
++    int TargetWidth() const override { return width_; }
++    int TargetHeight() const override { return height_; }
++
++    bool ConfigureGraphics(const GraphicsOptions& o, std::string* error) override {
++        if (!ValidateGraphicsOptions(o, error)) return false;
++        GraphicsOptions e;  // everything else stays at the original look
++        e.textureFilter = o.textureFilter;
++        e.syncInterval = o.syncInterval;
++        if (!offscreen_ && SDL_GL_SetSwapInterval(e.syncInterval) != 0) e.syncInterval = 0;
++        graphics_ = e;
++        return true;
++    }
++    const GraphicsOptions& EffectiveGraphics() const override { return graphics_; }
++
++    void SetPresent(const PresentParams& p) override { params_ = p; }
++    bool ResizeTarget(int w, int h) override {
++        if (w < 1 || h < 1 || w > maxTexture_ || h > maxTexture_) return false;
++        width_ = w;
++        height_ = h;
++        return true;
++    }
++    bool WindowSizePixels(int* w, int* h) const override {
++        if (offscreen_) return false;
++        SDL_GL_GetDrawableSize(window_, w, h);
++        return true;
++    }
++
++private:
++    enum Uniform { kWorld, kM0, kM1, kDiffuse, kLitU, kLocalU, kFogU, kFogColor, kAlpha, kSize, kUniforms };
++    static constexpr int kOffset[kUniforms + 1] = {0, 16, 32, 48, 52, 84, 244, 248, 252, 256, 260};
++    struct Program {
++        GLuint id = 0;
++        GLint loc[kUniforms] = {};
++        int valid[kUniforms] = {};  // floats of `last` known to be in the program
++        float last[260] = {};
++    };
++    struct Target { GLuint fbo = 0, color = 0, depth = 0; int w = 0, h = 0; };
++
++    bool Link(Program& p, const std::string& defs, const char* vs, const char* fs, std::string* error) {
++        const auto compile = [&](GLenum type, const char* body) -> GLuint {
++            const std::string text = "#version 300 es\n" + defs + body;
++            const char* s = text.c_str();
++            const GLuint sh = gl.CreateShader(type);
++            gl.ShaderSource(sh, 1, &s, nullptr);
++            gl.CompileShader(sh);
++            GLint ok = 0;
++            gl.GetShaderiv(sh, GL_COMPILE_STATUS, &ok);
++            if (!ok) {
++                char log[1024] = {};
++                gl.GetShaderInfoLog(sh, sizeof(log) - 1, nullptr, log);
++                if (error) *error = "shader (" + defs + "): " + log;
++                gl.DeleteShader(sh);
++                return 0;
++            }
++            return sh;
++        };
++        const GLuint v = compile(GL_VERTEX_SHADER, vs), f = v ? compile(GL_FRAGMENT_SHADER, fs) : 0;
++        if (!v || !f) { if (v) gl.DeleteShader(v); return false; }
++        p.id = gl.CreateProgram();
++        gl.AttachShader(p.id, v);
++        gl.AttachShader(p.id, f);
++        gl.LinkProgram(p.id);
++        gl.DeleteShader(v);
++        gl.DeleteShader(f);
++        GLint ok = 0;
++        gl.GetProgramiv(p.id, GL_LINK_STATUS, &ok);
++        if (!ok) {
++            char log[1024] = {};
++            gl.GetProgramInfoLog(p.id, sizeof(log) - 1, nullptr, log);
++            if (error) *error = "program (" + defs + "): " + log;
++            return false;
++        }
++        static const char* const names[kUniforms] = {"u_world", "u_m0", "u_m1", "u_diffuse", "u_lit", "u_local", "u_fog", "u_fogColor", "u_alpha", "u_size"};
++        for (int i = 0; i < kUniforms; ++i) p.loc[i] = gl.GetUniformLocation(p.id, names[i]);
++        gl.UseProgram(p.id);
++        const GLint tex = gl.GetUniformLocation(p.id, "u_tex");
++        if (tex >= 0) gl.Uniform1i(tex, 0);
++        program_ = p.id;
++        return true;
++    }
++
++    void Use(Program& p) { if (program_ != p.id) { gl.UseProgram(p.id); program_ = p.id; } }
++    bool Changed(Program& p, int u, const float* v, int floats) {
++        if (p.loc[u] < 0) return false;
++        float* last = p.last + kOffset[u];
++        if (p.valid[u] >= floats && std::memcmp(last, v, floats * sizeof(float)) == 0) return false;
++        std::memcpy(last, v, floats * sizeof(float));
++        p.valid[u] = std::max(p.valid[u], floats);
++        return true;
++    }
++    void Set4(Program& p, int u, const float* v, int count) { if (Changed(p, u, v, count * 4)) gl.Uniform4fv(p.loc[u], count, v); }
++    void SetM(Program& p, int u, const float* v) { if (Changed(p, u, v, 16)) gl.UniformMatrix4fv(p.loc[u], 1, GL_FALSE, v); }
++
++    bool UseModel(const ModelConstants& c, bool hasTexture) {
++        const bool textured = c.flags[0] > 0.5f && hasTexture, lit = c.litDir[3] > 0.5f, fog = c.fogParams[2] > 0.5f;
++        const int locals = lit ? std::clamp(static_cast<int>(c.localCount[0]), 0, kMaxLocalLights) : 0;
++        Program& p = model_[(textured ? kTex : 0) | (c.flags[2] >= 0 ? kAlphaTest : 0) | (fog ? kFog : 0) | (lit ? kLit : 0) | (locals ? kLocal : 0)];
++        Use(p);
++        const bool split = c.localCount[2] > 0.5f;
++        SetM(p, kM0, split ? c.modelView : c.world);
++        SetM(p, kM1, split ? c.projection : c.viewProj);
++        Set4(p, kDiffuse, c.diffuse, 1);
++        const float alpha[4] = {c.flags[2], c.flags[3] > 1.5f ? 1.0f : 0.0f, 0, 0};
++        Set4(p, kAlpha, alpha, 1);
++        if (fog) {
++            Set4(p, kFogU, c.fogParams, 1);
++            Set4(p, kFogColor, c.fogColor, 1);
++        }
++        if (lit) {
++            SetM(p, kWorld, c.world);
++            float l[32] = {};
++            const float* src[7] = {c.litDir, c.litDiffuse, c.litAmbient, c.localCount, c.matSpecular, c.litSpecular, c.eyePos};
++            for (int i = 0; i < 7; ++i) std::memcpy(l + i * 4, src[i], 16);
++            Set4(p, kLitU, l, 8);
++            if (locals) Set4(p, kLocalU, c.local[0], locals * 5);
++        }
++        return textured;
++    }
++
++    void ResetState() {
++        gl.Enable(GL_DEPTH_TEST);
++        gl.DepthMask(GL_TRUE);
++        gl.Disable(GL_BLEND);
++        gl.Disable(GL_CULL_FACE);
++        gl.ActiveTexture(GL_TEXTURE0);
++        blend_ = 0; blendFunc_ = -1; zfunc_ = -1; zwrite_ = 1; cull_ = 1; vaoBound_ = -1; boundTexture_ = boundSampler_ = 0;
++        gl.BindTexture(GL_TEXTURE_2D, 0);
++        gl.BindSampler(0, 0);
++    }
++    void ApplyState(const GpuState& s, bool sprite) {
++        if (s.blendEnable != blend_) { s.blendEnable ? gl.Enable(GL_BLEND) : gl.Disable(GL_BLEND); blend_ = s.blendEnable; }
++        if (s.blendEnable) {
++            const int f = s.srcBlend << 8 | s.dstBlend;
++            if (f != blendFunc_) {
++                gl.BlendFuncSeparate(Blend(s.srcBlend, false), Blend(s.dstBlend, false), Blend(s.srcBlend, true), Blend(s.dstBlend, true));
++                blendFunc_ = f;
++            }
++        }
++        if (s.zfunc != zfunc_) { gl.DepthFunc(GL_NEVER + std::clamp(ReversedDepthCompare(s.zfunc), 1, 8) - 1); zfunc_ = s.zfunc; }
++        if (s.zwrite != zwrite_) { gl.DepthMask(s.zwrite ? GL_TRUE : GL_FALSE); zwrite_ = s.zwrite; }
++        const int cull = sprite || s.cull <= 1 ? 1 : s.cull;
++        if (cull != cull_) {
++            if (cull == 1) gl.Disable(GL_CULL_FACE);
++            else {
++                if (cull_ == 1) gl.Enable(GL_CULL_FACE);
++                gl.CullFace(cull == 2 ? GL_FRONT : GL_BACK);  // front faces are clockwise
++            }
++            cull_ = cull;
++        }
++    }
++    GLuint Sampler(const GpuState& s) {
++        const int key = (s.linear ? 1 : 0) | s.addrU << 1 | s.addrV << 4 | s.mipmapped << 8;
++        if (key == lastSamplerKey_) return lastSampler_;
++        auto it = samplers_.find(key);
++        if (it == samplers_.end()) {
++            GLuint id = 0;
++            gl.GenSamplers(1, &id);
++            const bool nearMin = s.mipmapped == 2 && !s.linear;
++            gl.SamplerParameteri(id, GL_TEXTURE_MAG_FILTER, s.linear ? GL_LINEAR : GL_NEAREST);
++            gl.SamplerParameteri(id, GL_TEXTURE_MIN_FILTER, s.mipmapped ? (nearMin ? GL_NEAREST_MIPMAP_LINEAR : GL_LINEAR_MIPMAP_LINEAR)
++                                                                        : (s.linear ? GL_LINEAR : GL_NEAREST));
++            gl.SamplerParameteri(id, GL_TEXTURE_WRAP_S, static_cast<GLint>(Address(s.addrU)));
++            gl.SamplerParameteri(id, GL_TEXTURE_WRAP_T, static_cast<GLint>(Address(s.addrV)));
++            it = samplers_.emplace(key, id).first;
++        }
++        lastSamplerKey_ = key;
++        return lastSampler_ = it->second;
++    }
++    void Stream(int i, const void* v, size_t bytes) {
++        if (!bytes) return;
++        gl.BindBuffer(GL_ARRAY_BUFFER, vbo_[i]);
++        gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(bytes), v, GL_STREAM_DRAW);  // orphan: no wait on the GPU
++    }
++
++    void DestroyTarget(Target& t) {
++        if (t.fbo) gl.DeleteFramebuffers(1, &t.fbo);
++        if (t.color) gl.DeleteTextures(1, &t.color);
++        if (t.depth) gl.DeleteRenderbuffers(1, &t.depth);
++        t = {};
++    }
++    bool EnsureTarget(Target& t, int w, int h, bool depth) {
++        if (t.fbo && t.w == w && t.h == h) return true;
++        DestroyTarget(t);
++        gl.GenTextures(1, &t.color);
++        gl.BindTexture(GL_TEXTURE_2D, t.color);
++        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        gl.GenFramebuffers(1, &t.fbo);
++        gl.BindFramebuffer(GL_FRAMEBUFFER, t.fbo);
++        gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.color, 0);
++        if (depth) {
++            gl.GenRenderbuffers(1, &t.depth);
++            gl.BindRenderbuffer(GL_RENDERBUFFER, t.depth);
++            gl.RenderbufferStorage(GL_RENDERBUFFER, HGL_DEPTH_COMPONENT24, w, h);
++            gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, t.depth);
++        }
++        t.w = w;
++        t.h = h;
++        boundTexture_ = 0;
++        if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
++            fprintf(stderr, "GLES: %dx%d render target is incomplete\n", w, h);
++            DestroyTarget(t);
++            return false;
++        }
++        return true;
++    }
++    void DrawPresent(GLuint fbo, int x, int y, int w, int h) {
++        gl.BindFramebuffer(GL_FRAMEBUFFER, fbo);
++        gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++        gl.ClearColor(0, 0, 0, 1);
++        gl.Clear(GL_COLOR_BUFFER_BIT);
++        gl.Disable(GL_DEPTH_TEST);
++        gl.Disable(GL_BLEND);
++        gl.Disable(GL_CULL_FACE);
++        gl.Viewport(x, y, w, h);
++        Use(present_);
++        const float size[4] = {static_cast<float>(width_), static_cast<float>(height_), static_cast<float>(w) / width_, static_cast<float>(h) / height_};
++        Set4(present_, kSize, size, 1);
++        gl.BindVertexArray(vao_[3]);
++        gl.BindTexture(GL_TEXTURE_2D, scene_.color);
++        gl.BindSampler(0, 0);
++        gl.DrawArrays(GL_TRIANGLES, 0, 3);
++    }
++    bool Read(int w, int h, std::vector<uint8_t>* rgba) {
++        std::vector<uint8_t> up(static_cast<size_t>(w) * h * 4);
++        gl.ReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, up.data());
++        rgba->resize(up.size());
++        const size_t row = static_cast<size_t>(w) * 4;
++        for (int y = 0; y < h; ++y) std::memcpy(rgba->data() + y * row, up.data() + (h - 1 - y) * row, row);
++        const GLenum e = gl.GetError();
++        if (e) fprintf(stderr, "GLES error 0x%X\n", e);
++        return e == GL_NO_ERROR;
++    }
++
++    Gl gl;
++    SDL_Window* window_ = nullptr;
++    SDL_GLContext context_ = nullptr;
++    std::string name_ = "gles3";
++    bool ready_ = false, offscreen_ = false, direct_ = false, directAllowed_ = true;
++    int width_ = 640, height_ = 480, originX_ = 0, originY_ = 0;
++    GLint windowDepthBits_ = 0, maxTexture_ = 2048;
++    GraphicsOptions graphics_;
++    PresentParams params_;
++    Program model_[kModelVariants], sprite_[4], present_;
++    Target scene_, capture_;
++    GLuint vbo_[3] = {}, vao_[4] = {};
++    size_t staticBytes_ = 0, staticCapacity_ = 0;
++    std::vector<GLuint> textures_;
++    std::map<int, GLuint> samplers_;
++    int lastSamplerKey_ = -1;
++    GLuint lastSampler_ = 0, program_ = 0, boundTexture_ = 0, boundSampler_ = 0;
++    int blend_ = 0, blendFunc_ = -1, zfunc_ = -1, zwrite_ = 1, cull_ = 1, vaoBound_ = -1;
++};
++
++}  // namespace
++
++std::unique_ptr<GpuDevice> CreateGlesDevice(const GpuDeviceDesc& desc, std::string* error) {
++    auto d = std::make_unique<GlesDevice>();
++    if (!d->Init(desc, error)) return nullptr;
++    return d;
++}
++
++}  // namespace port
+diff --git a/src/port/render/gles_device.h b/src/port/render/gles_device.h
+new file mode 100644
+index 0000000..5d524b4
+--- /dev/null
++++ b/src/port/render/gles_device.h
+@@ -0,0 +1,13 @@
++#pragma once
++// OpenGL ES 3.0 backend for ARM handhelds (Mali-G31 class). SDL2 owns the window and the context.
++#include <memory>
++#include <string>
++#include "gpu_device.h"
++
++namespace port {
++// nativeWindow: SDL_Window* created with SDL_WINDOW_OPENGL. offscreen: hidden window, ReadPixels / ReadPresentation work.
++std::unique_ptr<GpuDevice> CreateGlesDevice(const GpuDeviceDesc& desc, std::string* error);
++#ifdef HOTD2_REFERENCE_D3D11
++extern std::string testShotPath;  // PC test build: the next window frame is saved here
++#endif
++}
+diff --git a/src/port/render/gles_texture.h b/src/port/render/gles_texture.h
+new file mode 100644
+index 0000000..bb14b15
+--- /dev/null
++++ b/src/port/render/gles_texture.h
+@@ -0,0 +1,81 @@
++#pragma once
++// Upload-ready texture levels (lossless 16-bit formats where the image fits one), built off the render thread.
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <vector>
++
++#include "asset_store.h"
++#include "texture_mips.h"
++
++namespace port {
++
++// 16-bit layout an image fits exactly: 0 none (RGBA8), 1 = 565, 2 = 5551, 3 = 4444.
++inline int PackedLayout(const RgbaImage& img) {
++    bool r565 = true, r5551 = true, r4444 = true;
++    const uint8_t* p = img.pixels.data();
++    const auto e5 = [](uint8_t v) { return static_cast<uint8_t>((v >> 3) << 3 | v >> 5) == v; };
++    const auto e6 = [](uint8_t v) { return static_cast<uint8_t>((v >> 2) << 2 | v >> 6) == v; };
++    const auto e4 = [](uint8_t v) { return (v >> 4) * 17 == v; };
++    for (size_t n = img.pixels.size() / 4; n; --n, p += 4) {
++        const bool rb5 = e5(p[0]) && e5(p[2]);
++        r565 = r565 && p[3] == 255 && rb5 && e6(p[1]);
++        r5551 = r5551 && (p[3] == 0 || p[3] == 255) && rb5 && e5(p[1]);
++        r4444 = r4444 && e4(p[0]) && e4(p[1]) && e4(p[2]) && e4(p[3]);
++        if (!r565 && !r5551 && !r4444) return 0;
++    }
++    return r565 ? 1 : r5551 ? 2 : 3;
++}
++
++struct PreparedTexture {
++    struct Level { int width, height; std::vector<uint8_t> data; };
++    int layout = 0;
++    std::vector<Level> levels;
++};
++
++inline std::shared_ptr<const PreparedTexture> PrepareTexture(const RgbaImage& img, bool alphaWeighted) {
++    auto out = std::make_shared<PreparedTexture>();
++    out->layout = PackedLayout(img);
++    const auto add = [&](const RgbaImage& m) {
++        PreparedTexture::Level level{m.width, m.height, {}};
++        if (!out->layout) level.data = m.pixels;
++        else {
++            struct Table {
++                uint8_t q4[256], q5[256], q6[256];
++                Table() {
++                    for (int v = 0; v < 256; ++v) {
++                        q4[v] = static_cast<uint8_t>((v * 15 + 127) / 255);
++                        q5[v] = static_cast<uint8_t>((v * 31 + 127) / 255);
++                        q6[v] = static_cast<uint8_t>((v * 63 + 127) / 255);
++                    }
++                }
++            };
++            static const Table t;
++            const size_t n = m.pixels.size() / 4;
++            level.data.resize(n * 2);
++            const uint8_t* p = m.pixels.data();
++            uint8_t* o = level.data.data();
++            const auto put = [&](uint32_t v) {
++                const uint16_t w = static_cast<uint16_t>(v);
++                std::memcpy(o, &w, 2);
++                o += 2;
++                p += 4;
++            };
++            if (out->layout == 1) for (size_t i = 0; i < n; ++i) put(t.q5[p[0]] << 11 | t.q6[p[1]] << 5 | t.q5[p[2]]);
++            else if (out->layout == 2) for (size_t i = 0; i < n; ++i) put(t.q5[p[0]] << 11 | t.q5[p[1]] << 6 | t.q5[p[2]] << 1 | (p[3] >= 128));
++            else for (size_t i = 0; i < n; ++i) put(t.q4[p[0]] << 12 | t.q4[p[1]] << 8 | t.q4[p[2]] << 4 | t.q4[p[3]]);
++        }
++        out->levels.push_back(std::move(level));
++    };
++    add(img);
++    for (const RgbaImage& m : BuildTextureMips(img, alphaWeighted)) add(m);
++    return out;
++}
++
++// Both mip weightings; opaque images share one.
++inline void PrepareImage(RgbaImage& img) {
++    img.prepared[0] = PrepareTexture(img, false);
++    img.prepared[1] = img.prepared[0]->layout == 1 ? img.prepared[0] : PrepareTexture(img, true);
++}
++
++}  // namespace port
+diff --git a/src/port/render/hitch_stats.h b/src/port/render/hitch_stats.h
+new file mode 100644
+index 0000000..26df737
+--- /dev/null
++++ b/src/port/render/hitch_stats.h
+@@ -0,0 +1,18 @@
++#pragma once
++// Main-thread time spent on first-use work since the last report (HOTD2_PLAY_TIMING's "slow frame" lines).
++#include <chrono>
++namespace port {
++struct HitchStats {
++    double upload = 0, decode = 0, model = 0, build = 0, vertices = 0, swap = 0;
++};
++inline HitchStats hitch;
++inline double swapTotalMs = 0;  // time spent in buffer swaps since the start (frame statistics)
++class HitchTimer {
++public:
++    explicit HitchTimer(double& out) : out_(out) {}
++    ~HitchTimer() { out_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start_).count(); }
++private:
++    double& out_;
++    std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
++};
++}  // namespace port
+diff --git a/src/port/render/model_renderer.cpp b/src/port/render/model_renderer.cpp
+index 7ce04a5..d316e72 100644
+--- a/src/port/render/model_renderer.cpp
++++ b/src/port/render/model_renderer.cpp
+@@ -1,3 +1,4 @@
++#include "render/hitch_stats.h"
+ #include "model_renderer.h"
+ #include "mesh_refinement.h"
+ #include "naomi_flash_sort.h"
+@@ -148,6 +149,7 @@ bool ModelRenderer::Init(GpuDevice* device, std::string* error) {
+ 
+ GpuTexture ModelRenderer::TextureView(const RgbaImage* img, bool alphaWeighted) {
+     if (!img) return 0;
++    if (img->prepared[0] && img->prepared[0] == img->prepared[1]) alphaWeighted = false;  // opaque: one texture serves both
+     const auto key = std::make_pair(img, alphaWeighted);
+     auto it = textures_.find(key);
+     if (it != textures_.end()) return it->second;
+@@ -196,6 +198,7 @@ const ModelRenderer::ModelGpu& ModelRenderer::CachedModel(AssetStore& assets, co
+     auto it = models_.find(key);
+     if (it != models_.end()) return it->second;
+     ModelGpu& g = models_[key];
++    HitchTimer timer(hitch.build);
+     BuildMeshes(assets, model, polName, g, cacheVerts_, false,refinement);
+     cacheDirty_ = true;
+     return g;
+@@ -208,7 +211,13 @@ void ModelRenderer::BuildMeshes(AssetStore& assets, const game::Model* model, co
+     // runs of one cull mode (one draw each). The state carried over from the previous model is not modelled (a model
+     // starts with "none").
+     static const int kCull[4] = { 1, 1, 3, 2 };
+-    const bool cullOff = getenv("HOTD2_CULL_OFF") != nullptr;
++    static const bool cullOff = getenv("HOTD2_CULL_OFF") != nullptr;
++#ifdef HOTD2_HANDHELD
++    // Motion vectors, shadow maps and mesh refinement are not in this build: their per-vertex inputs are not computed.
++    constexpr bool extras = false;
++#else
++    constexpr bool extras = true;
++#endif
+     const bool layeredCards = HasLayeredAlphaCards(*model);
+     int cull = 1;
+     for (const game::ModelMesh& mesh : model->meshes) {
+@@ -240,7 +249,7 @@ void ModelRenderer::BuildMeshes(AssetStore& assets, const game::Model* model, co
+         }
+         m.count = static_cast<uint32_t>(verts.size()) - m.first;
+         for(int k=0;k<3;++k){m.shadowBounds[k]=1e30f;m.shadowBounds[k+3]=-1e30f;}
+-        for(uint32_t v=m.first;v<m.first+m.count;++v)for(int k=0;k<3;++k){
++        if(extras||refinement>0)for(uint32_t v=m.first;v<m.first+m.count;++v)for(int k=0;k<3;++k){
+             m.shadowBounds[k]=std::min(m.shadowBounds[k],verts[v].pos[k]);
+             m.shadowBounds[k+3]=std::max(m.shadowBounds[k+3],verts[v].pos[k]);
+         }
+@@ -248,7 +257,7 @@ void ModelRenderer::BuildMeshes(AssetStore& assets, const game::Model* model, co
+         auto mix = [&](uint32_t value) { topology = (topology ^ value) * 1099511628211ull; };
+         mix(static_cast<uint32_t>(mesh.strips.size()));
+         if(refined)mix(0x504e0000u|static_cast<uint32_t>(refinement));
+-        for (const auto& strip : mesh.strips) {
++        if (extras) for (const auto& strip : mesh.strips) {
+             mix(strip.ctrl); mix(strip.triangleList ? 1u : 0u); mix(static_cast<uint32_t>(strip.vertices.size()));
+             for (uint32_t offset : strip.offsets) mix(offset);
+         }
+@@ -327,7 +336,9 @@ void ModelRenderer::SetScene(AssetStore& assets, const std::vector<SceneItem>& i
+     itemShadowCaster_.clear();
+     stats_ = {};
+     boundsValid_ = false;
++    dynModels_.swap(spareDynModels_);
+     dynModels_.clear();
++    size_t spareDyn = 0;
+     dynVerts_.clear();
+     for (const SceneItem& item : items) {
+         const float* t = item.transform;
+@@ -336,7 +347,10 @@ void ModelRenderer::SetScene(AssetStore& assets, const std::vector<SceneItem>& i
+             (item.refineGeometry||(item.motionTracked&&assets.RefineModel(item.motionIdentity.model)))?device_->EffectiveGraphics().meshRefinement:0;
+         const ModelGpu* gp;
+         if (item.dynamicGeometry) {
+-            dynModels_.push_back(std::make_unique<ModelGpu>());
++            if (spareDyn < spareDynModels_.size()) {
++                dynModels_.push_back(std::move(spareDynModels_[spareDyn++]));
++                dynModels_.back()->meshes.clear();
++            } else dynModels_.push_back(std::make_unique<ModelGpu>());
+             BuildMeshes(assets, item.model, item.polName, *dynModels_.back(), dynVerts_, true,refinement);
+             gp = dynModels_.back().get();
+         } else {
+@@ -986,6 +1000,14 @@ void ModelRenderer::DrawGame(int width, int height, const float viewProj[16], co
+     fc.flags[1] = 1;  // unlit
+ 
+     GpuDrawList out;
++    // Keep the arrays' storage from frame to frame: a draw's constants are over 1 KB.
++    out.draws.swap(spareDraws_); out.draws.clear();
++    out.model.swap(spareModel_); out.model.clear();
++    out.sprite.swap(spareSprite_); out.sprite.clear();
++    struct KeepStorage {
++        ModelRenderer& r; GpuDrawList& l;
++        ~KeepStorage() { r.spareDraws_.swap(l.draws); r.spareModel_.swap(l.model); r.spareSprite_.swap(l.sprite); }
++    } keepStorage{*this, out};
+     std::vector<size_t> nativeFlashDraws;
+     std::vector<uint8_t> nativeOpaqueSprites(sprites?sprites->size():0,0);
+     out.width = width;
+diff --git a/src/port/render/model_renderer.h b/src/port/render/model_renderer.h
+index df24940..9429997 100644
+--- a/src/port/render/model_renderer.h
++++ b/src/port/render/model_renderer.h
+@@ -229,6 +229,10 @@ private:
+     std::vector<std::array<float, 16>> itemModelView_;
+     std::vector<uint8_t> itemDirectModelView_;
+     std::vector<std::unique_ptr<ModelGpu>> dynModels_;  // this frame's dynamic-geometry items
++    std::vector<std::unique_ptr<ModelGpu>> spareDynModels_;  // the last frame's, reused
++    std::vector<GpuDraw> spareDraws_;  // DrawGame's storage between frames
++    std::vector<ModelConstants> spareModel_;
++    std::vector<SpriteConstants> spareSprite_;
+     std::vector<game::ModelVertex> dynVerts_;
+     bool dynUploadPending_ = false;
+     std::vector<std::array<float, 3>> itemOrigin_;  // world translation of each scene item
+diff --git a/src/port/render/png_read.cpp b/src/port/render/png_read.cpp
+index 1bdcecc..dad2d84 100644
+--- a/src/port/render/png_read.cpp
++++ b/src/port/render/png_read.cpp
+@@ -1,3 +1,4 @@
++#include "game/file_bytes.h"
+ #include "render/png_read.h"
+ 
+ #include <algorithm>
+@@ -420,7 +421,7 @@ bool ReadPngLimited(const uint8_t* data, size_t size, size_t maxRgbaBytes, PngIm
+ bool ReadPngFile(const std::string& path, PngImage& out, std::string* error) {
+     std::ifstream f(path, std::ios::binary);
+     if (!f) return Fail(error, "cannot open");
+-    std::vector<uint8_t> d((std::istreambuf_iterator<char>(f)), {});
++    std::vector<uint8_t> d = game::ReadFileBytes(f);
+     return ReadPng(d.data(), d.size(), out, error);
+ }
+ 
+diff --git a/src/port/render/sdl_gpu_device.cpp b/src/port/render/sdl_gpu_device.cpp
+index dfe2b68..bd50548 100644
+--- a/src/port/render/sdl_gpu_device.cpp
++++ b/src/port/render/sdl_gpu_device.cpp
+@@ -24,7 +24,7 @@
+ #include "third_party/smaa/AreaTex.h"
+ #include "third_party/smaa/SearchTex.h"
+ 
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+ #include <d3dcompiler.h>
+ #pragma comment(lib, "d3dcompiler.lib")
+ #endif
+@@ -306,7 +306,7 @@ bool SdlGpuDevice::Init(const GpuDeviceDesc& desc, std::string* error) {
+     follow_ = desc.followWindowSize && window_;
+     sync_ = desc.syncInterval;
+     graphics_.syncInterval = sync_;
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     const SDL_GPUShaderFormat formats = SDL_GPU_SHADERFORMAT_DXBC;
+ #else
+     const SDL_GPUShaderFormat formats = 0;
+@@ -371,7 +371,7 @@ bool SdlGpuDevice::Init(const GpuDeviceDesc& desc, std::string* error) {
+ }
+ 
+ bool SdlGpuDevice::CreateShaders(std::string* error) {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     struct Def {
+         const char* src;
+         size_t size;
+@@ -757,7 +757,7 @@ void SdlGpuDevice::ReleaseCmaa(CmaaState& state) {
+ }
+ 
+ bool SdlGpuDevice::EnsureCmaa(std::string* error) {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     if(!cmaaCs_[4]) {
+         const auto source=CmaaShaderSource(true);
+         const char* entries[]={"ResetCS","EdgesColor2x2CS","ComputeDispatchArgsCS","ProcessCandidatesCS","DeferredColorApply2x2CS"};
+diff --git a/src/port/render/texture_mips.h b/src/port/render/texture_mips.h
+index ba4f8b7..5d61b24 100644
+--- a/src/port/render/texture_mips.h
++++ b/src/port/render/texture_mips.h
+@@ -15,12 +15,37 @@ inline std::vector<RgbaImage> BuildTextureMips(const RgbaImage& base, bool alpha
+     std::vector<RgbaImage> levels;
+     if (base.width <= 0 || base.height <= 0 ||
+         base.pixels.size() != static_cast<size_t>(base.width) * base.height * 4) return levels;
++    levels.reserve(16);  // src points into it
+     const RgbaImage* src = &base;
+     while (src->width > 1 || src->height > 1) {
+         RgbaImage dst;
+         dst.width = std::max(1, src->width / 2);
+         dst.height = std::max(1, src->height / 2);
+         dst.pixels.resize(static_cast<size_t>(dst.width) * dst.height * 4);
++        if (src->width == dst.width * 2 && src->height == dst.height * 2) {  // the usual 2x2 case, same results
++            const size_t stride = static_cast<size_t>(src->width) * 4;
++            const uint8_t* row = src->pixels.data();
++            uint8_t* out = dst.pixels.data();
++            for (int y = 0; y < dst.height; ++y, row += stride * 2) {
++                const uint8_t* a = row;
++                const uint8_t* b = row + stride;
++                for (int x = 0; x < dst.width; ++x, a += 8, b += 8, out += 4) {
++                    const uint32_t alpha = a[3] + a[7] + b[3] + b[7];
++                    if (!alphaWeighted || alpha == 1020) {
++                        for (int c = 0; c < 3; ++c) out[c] = static_cast<uint8_t>((a[c] + a[c + 4] + b[c] + b[c + 4] + 2) >> 2);
++                    } else if (!alpha) {
++                        out[0] = out[1] = out[2] = 0;
++                    } else {
++                        for (int c = 0; c < 3; ++c)
++                            out[c] = static_cast<uint8_t>((a[c] * a[3] + a[c + 4] * a[7] + b[c] * b[3] + b[c + 4] * b[7] + alpha / 2) / alpha);
++                    }
++                    out[3] = static_cast<uint8_t>((alpha + 2) >> 2);
++                }
++            }
++            levels.push_back(std::move(dst));
++            src = &levels.back();
++            continue;
++        }
+         for (int y = 0; y < dst.height; ++y) for (int x = 0; x < dst.width; ++x) {
+             const int x0 = x * src->width / dst.width, x1 = (x + 1) * src->width / dst.width;
+             const int y0 = y * src->height / dst.height, y1 = (y + 1) * src->height / dst.height;
+diff --git a/src/port/render/ui_font.cpp b/src/port/render/ui_font.cpp
+index 9187cfc..50629f3 100644
+--- a/src/port/render/ui_font.cpp
++++ b/src/port/render/ui_font.cpp
+@@ -1,7 +1,7 @@
+ #include "render/ui_font.h"
+ 
+ #include <algorithm>
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+ #ifndef NOMINMAX
+ #define NOMINMAX
+ #endif
+@@ -11,7 +11,7 @@
+ 
+ namespace port {
+ bool UiFont::Init() {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     constexpr int width = 1280, height = 576, cellW = 80, cellH = 96;
+     const wchar_t* names[] = {L"Impact", L"Bahnschrift"};
+     for (size_t faceIndex = 0; faceIndex < faces_.size(); ++faceIndex) {
+diff --git a/src/port/scene/scene.cpp b/src/port/scene/scene.cpp
+index 2591b6f..89a50eb 100644
+--- a/src/port/scene/scene.cpp
++++ b/src/port/scene/scene.cpp
+@@ -351,7 +351,7 @@ bool Scene::PrepareWorld(ModelRenderer& renderer, const game::World& world) {
+     if (!changed) return false;
+     // SetNaomiGraphics already retired asset images. Do not retire a second
+     // time after callers have prepared their current-profile sprite pointers.
+-    InvalidateVisuals(renderer,!profileChanged);
++    InvalidateVisuals(renderer,!profileChanged && !assets_->KeepBetweenScenes());
+     return true;
+ }
+ 
+@@ -428,6 +428,15 @@ ModelRenderer::Lighting Scene::MakeLighting(const game::WorldLight& l, const gam
+     return out;
+ }
+ 
++// Copies into one of the last frame's models: same content as a new copy, without allocating every strip again.
++void Scene::CopyForFrame(const game::Model& source) {
++    if (spareUsed_ < spareSkinned_.size()) {
++        std::unique_ptr<game::Model> m = std::move(spareSkinned_[spareUsed_++]);
++        *m = source;
++        skinned_.push_back(std::move(m));
++    } else skinned_.push_back(std::make_unique<game::Model>(source));
++}
++
+ game::Mat4 Scene::BuildFromWorld(ModelRenderer& renderer, const game::World& world, const std::vector<game::WorldDraw>* drawsOverride) {
+     if (assets_->VisualRevision() != visualRevision_) InvalidateVisuals(renderer,false);
+     const game::WorldCamera& cam = world.Camera();
+@@ -481,7 +490,9 @@ game::Mat4 Scene::BuildFromWorld(ModelRenderer& renderer, const game::World& wor
+     }
+     std::vector<ModelRenderer::SceneItem> items;
+     itemIds_.clear();
++    skinned_.swap(spareSkinned_);
+     skinned_.clear();
++    spareUsed_ = 0;
+     if (skinDefs_.empty()) skinDefs_ = game::SkinDefsByModel(assets_->Exe());
+     std::map<int, game::Model*> waved;  // models 0x1731..0x1734 with this frame's vertex wave
+     std::map<MotionIdentity,uint32_t> motionOccurrences;
+@@ -656,7 +667,7 @@ game::Mat4 Scene::BuildFromWorld(ModelRenderer& renderer, const game::World& wor
+             if (def != skinDefs_.end()) {
+                 game::SkinDef sd;
+                 if (game::LoadSkinDef(assets_->Exe(), def->second, sd)) {
+-                    skinned_.push_back(std::make_unique<game::Model>(*deformSource));
++                    CopyForFrame(*deformSource);
+                     game::SkinDeform(sd, skinned_.back()->blockStart, d.world, d.skin, d.skinCount, *skinned_.back(), twin);
+                     si.model = skinned_.back().get();
+                     si.dynamicGeometry = true;
+@@ -668,7 +679,7 @@ game::Mat4 Scene::BuildFromWorld(ModelRenderer& renderer, const game::World& wor
+             // Decoration vertex wave (0x0046DAB0 edits the loaded model; game::DecorWave on one copy per frame)
+             game::Model*& wm = waved[d.model];
+             if (!wm) {
+-                skinned_.push_back(std::make_unique<game::Model>(*deformSource));
++                CopyForFrame(*deformSource);
+                 if (!game::DecorWave(*skinned_.back(), d.model - 0x1731, d.wavePhase)) {
+                     static bool warned = false;
+                     if (!warned) fprintf(stderr, "scene: model %d has a non-reference strip (vertex wave walk differs)\n", d.model);
+@@ -718,7 +729,7 @@ game::Mat4 Scene::BuildFromWorld(ModelRenderer& renderer, const game::World& wor
+         }
+         if (d.edit) {
+             // In-memory model edits (bat / leech segments, 0x0040F960): seam vertices moved, material diffuse set.
+-            skinned_.push_back(std::make_unique<game::Model>(*si.model));
++            CopyForFrame(*si.model);
+             ApplyModelEdit(*d.edit, *skinned_.back(), [&](int id) -> const game::Model* {
+                 auto src = worldModels_.find(id);
+                 if (src == worldModels_.end()) {
+@@ -736,7 +747,7 @@ game::Mat4 Scene::BuildFromWorld(ModelRenderer& renderer, const game::World& wor
+             // normals and the matrix-stack top (the model-view): u = (1 - n.col0) * 0.5, v = (n.col1 + 1) * 0.5
+             const game::Mat4 m = d.viewSpace ? mv : d.world * cam.view;
+             if (!(si.dynamicGeometry && !skinned_.empty() && si.model == skinned_.back().get()))
+-                skinned_.push_back(std::make_unique<game::Model>(*si.model));
++                CopyForFrame(*si.model);
+             game::Model& em = *skinned_.back();
+             std::vector<uint32_t> offs;
+             for (const game::ModelMesh& mesh : em.meshes)
+diff --git a/src/port/scene/scene.h b/src/port/scene/scene.h
+index 94b779e..91e1330 100644
+--- a/src/port/scene/scene.h
++++ b/src/port/scene/scene.h
+@@ -155,6 +155,9 @@ private:
+     std::vector<game::World::SoundEvent> pendingSounds_;
+     std::map<int, uint32_t> skinDefs_;                  // skinned attachment definitions by model id
+     std::vector<std::unique_ptr<game::Model>> skinned_;  // this frame's deformed attachment copies
++    std::vector<std::unique_ptr<game::Model>> spareSkinned_;  // the last frame's, reused
++    size_t spareUsed_ = 0;
++    void CopyForFrame(const game::Model& source);  // appends to skinned_
+     RenderPoseHistory renderPose_;
+ public:
+     long long skinnedDraws_ = 0, altDraws_ = 0;  // diagnostics: world draws not fully applied by the renderer
+diff --git a/src/port/tools/play.cpp b/src/port/tools/play.cpp
+index 2ee4b8f..1a1b67c 100644
+--- a/src/port/tools/play.cpp
++++ b/src/port/tools/play.cpp
+@@ -38,7 +38,7 @@
+ #include <sstream>
+ #include <string>
+ #include <vector>
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+ #ifndef NOMINMAX
+ #define NOMINMAX
+ #endif
+@@ -60,6 +60,8 @@
+ #include "game/world_sound.h"
+ #include "platform/fixed_clock.h"
+ #include "platform/present_clock.h"
++#include "platform/vsync_pacer.h"
++#include "render/hitch_stats.h"
+ #include "port/net/leaderboard.h"
+ #include "port/play/cursor_visibility.h"
+ #include "port/play/display_pointer.h"
+@@ -98,7 +100,7 @@
+ #include "render/hud_composition.h"
+ #include "render/output_resolution.h"
+ #include "render/ui_font.h"
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+ #include "port/play/reconstruction_fallback.h"
+ #include "render/dlss_frame_generation.h"
+ #include "render/dlss_super_resolution.h"
+@@ -231,9 +233,9 @@ const char* const kUpdateBuildName = "2026 11 10 A";
+ const char* const kRejoinTicket = "hotd2re_rejoin.bin";
+ 
+ // The lobby server (server/lobby): "host:port"; hotd2re_settings.ini lobby=, HOTD2_LOBBY or --lobby override it.
+-const char* const kDefaultLobby = "64.23.186.88:27020";
++const char* const kDefaultLobby = "";
+ 
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+ struct DlssRuntime {
+     port::DlssSuperResolution processor;
+     port::FsrSuperResolution fsr;
+@@ -319,7 +321,7 @@ float HaltonJitter(uint64_t index, int base) {
+     return value - .5f;
+ }
+ double ThreadCpuMilliseconds() {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     FILETIME created{}, exited{}, kernel{}, user{};
+     if (GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) {
+         ULARGE_INTEGER k{}, u{};
+@@ -329,6 +331,9 @@ double ThreadCpuMilliseconds() {
+         u.HighPart = user.dwHighDateTime;
+         return (k.QuadPart + u.QuadPart) / 10000.0;
+     }
++#elif !defined(_WIN32)
++    timespec ts{};
++    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+ #endif
+     return 0;
+ }
+@@ -781,7 +786,7 @@ int main(int argc, char** argv) {
+         return 1;
+     }
+ #endif
+-#if defined(_WIN32) && defined(PLAY_GUI)
++#if defined(HOTD2_WIN32) && defined(PLAY_GUI)
+     // hotd2.exe (GUI subsystem): no console of its own. Started from a terminal, print there unless the output is
+     // already redirected (a file or pipe handed over by the caller).
+     if (GetFileType(GetStdHandle(STD_ERROR_HANDLE)) == FILE_TYPE_UNKNOWN && AttachConsole(ATTACH_PARENT_PROCESS)) {
+@@ -806,7 +811,7 @@ int main(int argc, char** argv) {
+                     "usage: play <game dir> [--audio] [--width W --height H] [--script file --screenshot out.png --frame F] %s\n"
+                     "(no game folder found next to or above the executable)\n",
+                     platform::CommonUsage());
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+             MessageBoxA(nullptr, "Cannot find the game folder (game\\Hod2.exe) above play.exe.\nStart it as: play.exe <game dir>",
+                         "hotd2-re play", MB_OK | MB_ICONERROR);
+ #endif
+@@ -1062,7 +1067,7 @@ int main(int argc, char** argv) {
+                 const std::string message = "Naomi graphics data could not be installed. "
+                     "Restart to retry, or install the complete release.\n\n" + contentError;
+                 std::fprintf(stderr, "%s\n", message.c_str());
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+                 MessageBoxA(nullptr, message.c_str(), "HOTD2RE - Naomi graphics", MB_OK | MB_ICONWARNING);
+ #endif
+             }
+@@ -1103,7 +1108,7 @@ int main(int argc, char** argv) {
+         return 1;
+     }
+     if (!typingReferenceOverride.empty()) {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+         const int referenceEnvironmentResult = _putenv_s("HOTD2_TYPING_REFERENCE",typingReferenceOverride.c_str());
+ #else
+         const int referenceEnvironmentResult = setenv("HOTD2_TYPING_REFERENCE",typingReferenceOverride.c_str(),1);
+@@ -1120,7 +1125,7 @@ int main(int argc, char** argv) {
+             const std::string message = "Typing of the Dead data could not be installed. "
+                 "The House of the Dead 2 is still available. Restart to retry, or install the complete release.\n\n" + contentError;
+             std::fprintf(stderr, "%s\n", message.c_str());
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+             MessageBoxA(nullptr, message.c_str(), "HOTD2RE Typing data", MB_OK | MB_ICONWARNING);
+ #endif
+         }
+@@ -1218,6 +1223,7 @@ int main(int argc, char** argv) {
+     port::net::LeaderboardClient rankings;
+     port::net::LeaderboardClient scoreUploader;
+     {
++#ifndef HOTD2_HANDHELD
+         // the lobby server: --lobby, HOTD2_LOBBY, the settings' lobby=, else the default (server/lobby/README.md)
+         std::string lobbyAddr =
+             !netLobby.empty() ? netLobby
+@@ -1231,6 +1237,7 @@ int main(int argc, char** argv) {
+         homeDirectory.SetLobbyServer(lobbyAddr, lobbyPort, nullptr);
+         if (!rankings.Configure(lobbyAddr, lobbyPort, port::net::kLeaderboardCompatibilityId, &err)) fprintf(stderr, "rankings: %s\n", err.c_str());
+         if (!scoreUploader.Configure(lobbyAddr, lobbyPort, port::net::kLeaderboardCompatibilityId, &err)) fprintf(stderr, "score uploads: %s\n", err.c_str());
++#endif
+     }
+     int netLocal = netHostMode ? 0 : 1, netRemote = netHostMode ? 1 : 0;
+     // Player identity belongs to the game, not to the connection. A surviving joiner must keep P2.
+@@ -1321,7 +1328,7 @@ int main(int argc, char** argv) {
+         const auto& c = net.Config();
+         // Replays must start from identical persistent data, independent of either machine's menu history.
+         const auto scratchSave =
+-            std::filesystem::temp_directory_path() / ("hotd2-network-" + std::to_string(GetCurrentProcessId()) + ".bin");
++            std::filesystem::temp_directory_path() / ("hotd2-network-" + std::to_string(std::time(nullptr)) + ".bin");
+         {
+             std::ofstream sf(scratchSave, std::ios::binary | std::ios::trunc);
+             sf.write(reinterpret_cast<const char*>(c.save.data()), c.save.size());
+@@ -1472,7 +1479,7 @@ int main(int argc, char** argv) {
+     warmGraphics();
+     scene.SetViewportAspect(viewportAspect);
+     bool rayAvailable = false, rayActive = false;
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     if (rayShadows && !gpu->EffectiveGraphics().naomiGraphics && !port::ConfigureNativeD3D12Raytracing(*gpu, true, &displayNotice))
+         std::fprintf(stderr, "Ray shadows unavailable: %s\n", displayNotice.c_str());
+     const auto rayInfo = port::GetNativeD3D12RaytracingInfo(*gpu);
+@@ -1535,14 +1542,14 @@ int main(int argc, char** argv) {
+     }
+ #endif
+     auto frameGenerationActive = [&] {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+         return generatedFrames.active;
+ #else
+         return false;
+ #endif
+     };
+     auto temporalUpscaleActive = [&] {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+         return dlss.active;
+ #else
+         return false;
+@@ -1612,7 +1619,7 @@ int main(int argc, char** argv) {
+         const int aw = headless ? (captureRenderSizeGiven ? captureRenderWidth : width) : static_cast<int>(std::lround(ah * aspect));
+         return port::ChooseOutputResolution(static_cast<port::OutputResolution>(volumes.display.resolutionMode), aw, ah, image.w, image.h);
+     };
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     auto disableReconstruction = [&](int outputWidth, int outputHeight, const std::string& reason) {
+         const auto fallback = play::RestoreNativeReconstruction(*gpu, outputWidth, outputHeight, reason);
+         if (fallback.detached) {
+@@ -1627,7 +1634,7 @@ int main(int argc, char** argv) {
+ #endif
+     auto resizeRender = [&](port::RenderSize size) {
+         int rw = size.width, rh = size.height;
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+         if (dlss.active) {
+             const int previousW = dlss.outputW, previousH = dlss.outputH;
+             const bool configured = dlss.Size(rw, rh, &rw, &rh, &displayNotice);
+@@ -1694,7 +1701,7 @@ int main(int argc, char** argv) {
+         }
+         const bool requestedRay = d.rayShadows && !gpu->EffectiveGraphics().naomiGraphics;
+         if (requestedRay != rayActive || d.rayShadows != appliedDisplay.rayShadows) {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+             if ((requestedRay || rayActive) && !port::ConfigureNativeD3D12Raytracing(*gpu, requestedRay, &displayNotice)) {
+                 if (d.rayShadows != appliedDisplay.rayShadows) d.rayShadows = appliedDisplay.rayShadows;
+             }
+@@ -1998,7 +2005,7 @@ int main(int argc, char** argv) {
+     world.SetPortTypingLeaderboard(typingRecords.Entries());
+     int leaderboardRequestsSeen = 0, lobbyRequestsSeen = 0, lobbyShortcut = 0;
+     uint64_t rankingsRevision = 0, completedRunSequence = 0, submissionRevision = 0;
+-    const bool interactiveScores = !headless && script.empty() && keyScript.empty();
++    const bool interactiveScores = false;  // handheld build: nothing is uploaded, no user name is asked for
+     play::ScoreSubmissionQueue scoreQueue;
+     if (interactiveScores) {
+         const auto queuePath = std::filesystem::path(settingsPath).parent_path() / "hotd2re_scores_pending.txt";
+@@ -2216,6 +2223,7 @@ int main(int argc, char** argv) {
+     // Fixed 60 Hz game clock (the original runs one game frame per 1/60 s); rendering follows the display.
+     platform::FixedClock clock;
+     platform::PresentClock presentClock;
++    platform::VsyncPacer pacer;  // handheld: game frames follow a ~60 Hz display
+     clock.Reset(plat.Seconds());
+     const double runStart = plat.Seconds();
+     long long gameFrames = 0, presented = 0;
+@@ -2679,7 +2687,7 @@ int main(int argc, char** argv) {
+                 wiiMouse = {};
+                 if (guns) guns->BeginFrame();
+             }
+-            steps = updatePrompt.IsOpen() ? 0 : clock.Advance(plat.Seconds());
++            steps = updatePrompt.IsOpen() ? 0 : pacer.Advance(clock, plat.Seconds(), !netplay && gpu->EffectiveGraphics().syncInterval > 0, presented);
+             gameFrames += steps;
+             if (runFrames > 0 && gameFrames >= runFrames) {
+                 const double t = plat.Seconds() - runStart;
+@@ -3634,7 +3642,19 @@ int main(int argc, char** argv) {
+             if (namePromptWasOpen && !netplay) continue;
+             world.SetPortLeaderboardRecording(!headless && script.empty() && keyScript.empty() && !net.CatchingUp() &&
+                                               !net.ReplayPending() && !replayStep);
++            static const bool stepTiming = std::getenv("HOTD2_STEP_TIMING") != nullptr;
++            const double stepStarted = stepTiming ? plat.Seconds() : 0;
+             if (!networkDesync.Advance([&] { world.Step(); })) break;
++            if (stepTiming) {
++                static int steps = 0; static double sum = 0, worst = 0;
++                const double ms = (plat.Seconds() - stepStarted) * 1000;
++                sum += ms; worst = std::max(worst, ms);
++                if (++steps % 300 == 0) {
++                    fprintf(stderr, "step timing: steps=%d frame=%u mean=%.3fms worst=%.3fms mode=%d draws=%zu\n", steps,
++                            static_cast<unsigned>(world.Frame()), sum / 300, worst, world.GameMode(), world.Draws().size());
++                    sum = worst = 0;
++                }
++            }
+             if (netplay) {
+                 const uint32_t hash = WorldHash(world);
+                 port::net::FrameInput applied[2];
+@@ -3782,15 +3802,28 @@ int main(int argc, char** argv) {
+                 // 0 -> 3 / 4, Res_LoadTexFile) are decoded on worker threads from now on, ahead of their first draw.
+                 static std::vector<uint8_t> prevTexFiles;
+                 const game::World& renderedWorld = attract.Get() ? *attract.Get() : world;
+-                if (scene.PrepareWorld(renderer, renderedWorld)) prevTexFiles.clear();
++                const bool worldCacheReset = scene.PrepareWorld(renderer, renderedWorld);
++                if (worldCacheReset) prevTexFiles.clear();
+                 const auto& tf = renderedWorld.Hud().texFiles;
+                 for (size_t f = 0; f < tf.size(); ++f)
+                     if (tf[f] != 0 && (f >= prevTexFiles.size() || prevTexFiles[f] == 0)) assets.PrefetchFile(static_cast<int>(f));
+                 prevTexFiles = tf;
++                // handheld: the files the coming scenes load, unpacked and decoded in the background long before use
++                static uint64_t upcomingKey = 0;
++                if (const uint64_t key = renderedWorld.UpcomingLoadsKey(); port::AssetStore::prepareForGles && (key != upcomingKey || worldCacheReset)) {
++                    upcomingKey = key;
++                    std::vector<int> pol, tex;
++                    if (key) renderedWorld.UpcomingLoads(&pol, &tex);
++                    for (const int file : tex) assets.PrefetchFile(file);
++                    for (const int file : pol)
++                        if (const std::string name = assets.PolFileName(static_cast<uint32_t>(file)); !name.empty()) assets.PrefetchPolFile(name);
++                    if (static const bool log = getenv("HOTD2_PLAY_TIMING") != nullptr; log)
++                        fprintf(stderr, "upcoming: key %llx frame %d: %zu pol, %zu tex files\n", static_cast<unsigned long long>(key), world.Frame(), pol.size(), tex.size());
++                }
+                 // the mode select: the usual next stop is arcade stage 1, whose section files, agents and the stage's
+                 // own file decode while the player is choosing (the stage-start frame draws them at once otherwise)
+                 static bool stage1Prefetched = false;
+-                if (!stage1Prefetched && world.GameMode() == 4 && !port::AssetDir().empty()) {
++                if (!stage1Prefetched && world.GameMode() == 4 && port::AssetStore::PrefetchOn()) {
+                     stage1Prefetched = true;
+                     game::StageSections s1;
+                     if (s1.Load(assets.Exe(), 0, false))
+@@ -3811,7 +3844,7 @@ int main(int argc, char** argv) {
+                     if (!pol.empty()) assets.PrefetchPolFile(pol);
+                 }
+                 // and the decoded ones get their GPU textures a few per frame, ahead of the first draw
+-                for (const port::RgbaImage* img : assets.DrainPrefetched(4)) renderer.WarmTexture(img);
++                for (const port::RgbaImage* img : assets.DrainPrefetched(2)) renderer.WarmTexture(img);
+             }
+             if (static const bool timing = getenv("HOTD2_PLAY_TIMING") != nullptr; timing) {
+                 // debug: frames that took longer than 30 ms of wall time since the previous one (hitches), with the
+@@ -3824,13 +3857,15 @@ int main(int argc, char** argv) {
+                 const int inl = assets.OverridesDecodedInline();
+                 const size_t gpu = renderer.TextureCount();
+                 if (ms > 30.0 && modeAge > 1) {
+-                    printf("slow frame %d: %.1f ms (mode %d, inline texture decodes %d, prefetched %d, gpu textures +%d, draws %d)\n",
+-                           world.Frame(), ms, world.GameMode(), inl - lastInline, assets.OverridesPrefetched(),
++                    printf("slow frame %d: %.1f ms [upload %.1f decode %.1f model %.1f build %.1f vertices %.1f swap %.1f] (mode %d, inline texture decodes %d, prefetched %d, gpu textures +%d, draws %d)\n",
++                           world.Frame(), ms, port::hitch.upload, port::hitch.decode, port::hitch.model, port::hitch.build,
++                           port::hitch.vertices, port::hitch.swap, world.GameMode(), inl - lastInline, assets.OverridesPrefetched(),
+                            static_cast<int>(gpu - lastGpu), static_cast<int>(world.Draws().size()));
+                     fflush(stdout);
+                 }
+                 last = now;
+                 lastInline = inl;
++                port::hitch = {};
+                 lastGpu = gpu;
+             }
+             if (const int* pv = world.Hud().portVolumes;
+@@ -3927,10 +3962,10 @@ int main(int argc, char** argv) {
+             headless && shotEvery > 0 && world.Frame() % shotEvery == shotPhase && world.Frame() >= shotFrom && world.Frame() < shotFrame;
+         if (headless && world.Frame() < shotFrame && !everyShot) continue;
+         int renderFrameCap = volumes.display.frameCap;
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+         if (generatedFrames.active) renderFrameCap = 60;
+ #endif
+-        if (!headless && !presentClock.Due(plat.Seconds(), renderFrameCap)) {
++        if (!headless && !pacer.Locked() && !presentClock.Due(plat.Seconds(), renderFrameCap)) {
+             plat.Delay(1);
+             continue;
+         }
+@@ -3992,7 +4027,7 @@ int main(int argc, char** argv) {
+         if (!world.Hud().paused) blink = world.Hud().frameCounter;
+         bool interpolate =
+             volumes.display.renderInterpolation && activeBudgetScene && !headless && (renderFrameCap == 0 || renderFrameCap > 60);
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+         interpolate &= !generatedFrames.active;
+ #endif
+         scene.SetRenderInterpolation(interpolate, static_cast<float>(clock.Alpha()));
+@@ -4072,7 +4107,7 @@ int main(int argc, char** argv) {
+             renderer.SetScene(assets, {});
+             vp = game::Mat4::Identity();
+             int cw = gpu->TargetWidth(), ch = gpu->TargetHeight();
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+             if (dlss.active) {
+                 cw = dlss.outputW;
+                 ch = dlss.outputH;
+@@ -4453,7 +4488,7 @@ int main(int argc, char** argv) {
+             const auto overlay = scene.MakeSpriteDraws(stats, .00001f, nullptr);
+             sprites.insert(sprites.end(), overlay.begin(), overlay.end());
+         }
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+         if (dlss.active && (!dlss.pendingFailure.empty() || !gpu->HudCompositionError().empty())) {
+             const std::string failure = dlss.pendingFailure.empty() ? gpu->HudCompositionError() : dlss.pendingFailure;
+             disableReconstruction(dlss.outputW, dlss.outputH, failure);
+@@ -4491,7 +4526,7 @@ int main(int argc, char** argv) {
+         lastRenderSeconds = renderSeconds;
+         lastRenderWorldFrame = world.Frame();
+         bool temporalEnabled = volumes.display.graphics.temporalAA;
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+         temporalEnabled |= dlss.active || generatedFrames.active;
+         if (generatedFrames.active)
+             port::SetNativeD3D12FrameGenerationPaused(*gpu, world.Hud().paused || menu.IsOpen() || optionsPage.IsOpen() || usernamePrompt.IsOpen() || updatePrompt.IsOpen());
+@@ -4500,14 +4535,14 @@ int main(int argc, char** argv) {
+             temporal.enabled = true;
+             temporal.frameId = ++temporalFrameId;
+             int phases = 8;
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+             if (dlss.active) {
+                 const float ratio = float(dlss.outputW) / gpu->TargetWidth();
+                 phases = std::clamp(int(std::lround(8 * ratio * ratio)), 8, 64);
+             }
+ #endif
+             bool jitter = volumes.display.graphics.temporalAA;
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+             jitter |= dlss.active;
+ #endif
+             if (jitter) {
+@@ -4535,7 +4570,7 @@ int main(int argc, char** argv) {
+             menu.Display().SetStatus(displayNotice);
+             std::fprintf(stderr, "HUD composition: %s\n", displayNotice.c_str());
+         }
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+         if (dlss.active && !dlss.error.empty() && dlss.error != displayNotice) {
+             displayNotice = dlss.error;
+             std::fprintf(stderr, "Temporal upscale: %s\n", displayNotice.c_str());
+@@ -4547,7 +4582,7 @@ int main(int argc, char** argv) {
+ #endif
+         auto finishFrame = [&] {
+             gpu->EndFrame();
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+             if (headless && generatedFrames.active && !frameGenerationCaptures.empty()) {
+                 std::vector<uint8_t> generated, retained;
+                 int w = 0, h = 0;
+@@ -4581,7 +4616,7 @@ int main(int argc, char** argv) {
+                 captureH = height;
+             }
+             bool read = false;
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+             if (dlss.active) {
+                 captureW = dlss.outputW;
+                 captureH = dlss.outputH;
+@@ -4656,7 +4691,7 @@ int main(int argc, char** argv) {
+                          frameStatistics.Percentile(.99), gpuText, perfCpuFrames ? perfCpuMs / perfCpuFrames : 0);
+                 perfDetail = label;
+                 perfVendor.clear();
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+                 if (generatedFrames.active) {
+                     const auto fg = port::GetNativeD3D12FrameGenerationStats(*gpu);
+                     snprintf(label, sizeof(label), "FG %.1f generated/s / %.1f retained/s",
+@@ -4677,6 +4712,24 @@ int main(int argc, char** argv) {
+             }
+         }
+         ++presented;
++        if (static const bool stats = getenv("HOTD2_FRAME_STATS") != nullptr; stats && !headless) {
++            static double last = 0;
++            static int n = 0, late = 0, bad = 0;
++            static double sum = 0, worst = 0, busy = 0, worstBusy = 0, lastSwap = 0;
++            const double work = (plat.Seconds() - last) * 1000 - (port::swapTotalMs - lastSwap);
++            lastSwap = port::swapTotalMs;
++            const double t = plat.Seconds(), ms = (t - last) * 1000;
++            if (last > 0) {
++                sum += ms; worst = std::max(worst, ms); busy += work; worstBusy = std::max(worstBusy, work); late += ms > 25; bad += ms > 50;
++                if (++n == 300) {
++                    printf("frame stats: game frame %d mode %d, %d presents, mean %.2f ms, worst %.1f ms, outside swap mean %.2f worst %.1f ms, >25 ms: %d, >50 ms: %d, locked %d\n",
++                           world.Frame(), world.GameMode(), n, sum / n, worst, busy / n, worstBusy, late, bad, pacer.Locked() ? 1 : 0);
++                    fflush(stdout);
++                    n = late = bad = 0; sum = worst = busy = worstBusy = 0;
++                }
++            }
++            last = t;
++        }
+     }
+     if (!headless && hordeRecords.Finish()) hordeRecords.Save(hordeRecordsPath);
+     if (netplay) {
+@@ -4694,7 +4747,7 @@ int main(int argc, char** argv) {
+     return 0;
+ }
+ 
+-#if defined(_WIN32) && defined(PLAY_GUI)
++#if defined(HOTD2_WIN32) && defined(PLAY_GUI)
+ // hotd2.exe: the GUI subsystem's entry point, forwarding to main (the CRT's __argc / __argv are the parsed command
+ // line). Linking the GUI exe with /ENTRY:mainCRTStartup instead made Windows Defender's heuristics flag it.
+ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) { return main(__argc, __argv); }
+diff --git a/src/port/update/typing_content.cpp b/src/port/update/typing_content.cpp
+index 8593435..8a0ded4 100644
+--- a/src/port/update/typing_content.cpp
++++ b/src/port/update/typing_content.cpp
+@@ -2,7 +2,7 @@
+ #include "update/naomi_content.h"
+ #include "update/naomi_audio_content.h"
+ 
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+ #include <windows.h>
+ #include <winhttp.h>
+ #include <bcrypt.h>
+diff --git a/src/port/update/update_check.cpp b/src/port/update/update_check.cpp
+index 57920f2..56c97e6 100644
+--- a/src/port/update/update_check.cpp
++++ b/src/port/update/update_check.cpp
+@@ -5,7 +5,7 @@
+ #include <thread>
+ #include <utility>
+ 
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+ #include <windows.h>
+ #include <winhttp.h>
+ #endif
+@@ -63,7 +63,7 @@ bool Newer(const Version& candidate, const Version& current) {
+     return candidate.revision > current.revision;
+ }
+ 
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+ class HttpHandle {
+ public:
+     explicit HttpHandle(HINTERNET value) : value_(value) {}
+@@ -134,7 +134,7 @@ struct UpdateCheck::State {
+ UpdateCheck::UpdateCheck() : state_(std::make_shared<State>()) {}
+ 
+ void UpdateCheck::Start(std::string currentBuild) {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     static std::atomic<bool> started = false;
+     Version current;
+     if (!ParseVersion(currentBuild, false, current) || started.exchange(true)) return;
+diff --git a/src/port/update/update_install.cpp b/src/port/update/update_install.cpp
+index 28de4bc..c7d639a 100644
+--- a/src/port/update/update_install.cpp
++++ b/src/port/update/update_install.cpp
+@@ -6,7 +6,7 @@
+ #include <stdexcept>
+ #include <string_view>
+ 
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+ #include <windows.h>
+ #include <shellapi.h>
+ #include <objbase.h>
+@@ -14,7 +14,7 @@
+ #endif
+ 
+ namespace port::update {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+ namespace {
+ namespace fs = std::filesystem;
+ 
+@@ -188,7 +188,7 @@ std::wstring QuoteWindowsArgument(const std::wstring& argument) {
+ #endif
+ 
+ bool StartUpdate(const std::string& tag, std::string* error) {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     if (AvailableRelease("2000 01 01 A", "https://github.com/GitFist/hotd2-re/releases/tag/" + tag) != tag || tag.empty()) {
+         if (error) *error = "This release cannot be installed automatically.";
+         return false;
+@@ -202,7 +202,7 @@ bool StartUpdate(const std::string& tag, std::string* error) {
+ }
+ 
+ Recovery RecoverInterruptedUpdate(std::string* error) {
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+     try {
+         const auto pending = Executable().parent_path() / L".hotd2-update/transaction.json";
+         if (!fs::exists(pending)) return Recovery::None;
+diff --git a/src/port/update/update_install.h b/src/port/update/update_install.h
+index b8cdd0c..d47af1c 100644
+--- a/src/port/update/update_install.h
++++ b/src/port/update/update_install.h
+@@ -14,7 +14,7 @@ enum class Recovery { None, Started, Failed };
+ // stop startup, so a partly updated installation never reaches gameplay.
+ Recovery RecoverInterruptedUpdate(std::string* error);
+ 
+-#ifdef _WIN32
++#ifdef HOTD2_WIN32
+ // Quotes one argument for CreateProcessW / CommandLineToArgvW.
+ std::wstring QuoteWindowsArgument(const std::wstring& argument);
+ #endif
+diff --git a/src/port/update/update_offline.cpp b/src/port/update/update_offline.cpp
+new file mode 100644
+index 0000000..1f9aeb4
+--- /dev/null
++++ b/src/port/update/update_offline.cpp
+@@ -0,0 +1,18 @@
++// Handheld build: no update checks and no content downloads. Nothing here touches the network.
++#include "update_check.h"
++#include "update_install.h"
++#include "typing_content.h"
++#include "naomi_content.h"
++#include "naomi_audio_content.h"
++namespace port::update {
++struct UpdateCheck::State {};
++UpdateCheck::UpdateCheck() = default;
++void UpdateCheck::Start(std::string) {}
++std::string UpdateCheck::TakeAvailable() { return {}; }
++std::string AvailableRelease(const std::string&, const std::string&) { return {}; }
++bool StartUpdate(const std::string&, std::string* e) { if (e) *e = "Updates are installed through PortMaster"; return false; }
++Recovery RecoverInterruptedUpdate(std::string*) { return Recovery::None; }
++bool EnsureTypingContent(const std::string&, std::string*) { return false; }
++bool EnsureNaomiContent(const std::string&, std::string*) { return false; }
++bool EnsureNaomiAudioContent(const std::string&, std::string*) { return false; }
++}

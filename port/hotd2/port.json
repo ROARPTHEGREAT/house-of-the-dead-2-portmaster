@@ -1,0 +1,29 @@
+{
+  "version": 2,
+  "name": "hotd2.zip",
+  "items": [
+    "The House of the Dead 2.sh",
+    "hotd2"
+  ],
+  "items_opt": null,
+  "attr": {
+    "title": "The House of the Dead 2",
+    "porter": [
+      "ROARPTHEGREAT"
+    ],
+    "desc": "The classic SEGA light-gun shooter, running natively. Aim with either analog stick.",
+    "inst": "Copy the files of the Windows version from your own disc to ports/hotd2/gamedata. See README.md for the folder layout.",
+    "genres": [
+      "action",
+      "arcade"
+    ],
+    "image": {},
+    "rtr": false,
+    "exp": false,
+    "runtime": null,
+    "reqs": [],
+    "arch": [
+      "aarch64"
+    ]
+  }
+}

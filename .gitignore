@@ -1,0 +1,17 @@
+# never commit game files, saves or logs
+*.exe
+*.wav
+*.img
+*.iso
+*.ccd
+*.cue
+*.sub
+*.zip
+__pycache__/
+log.txt
+port/hotd2/conf/
+port/hotd2/hotd2re_*
+port/hotd2/gamedata/*
+!port/hotd2/gamedata/*.txt
+# release files are attached to a GitHub release instead
+dist/

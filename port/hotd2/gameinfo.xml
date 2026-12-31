@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<gameList>
+  <game>
+    <path>./The House of the Dead 2.sh</path>
+    <name>The House of the Dead 2</name>
+    <desc>AMS agents James Taylor and Gary Stewart are sent to Venice, where a wave of the undead has been let loose. Shoot your way through six stages, rescue civilians to open new routes and defeat the bosses named after tarot cards. Native port of the Windows version; needs the game files from your own disc.</desc>
+    <releasedate>20010101T000000</releasedate>
+    <developer>Wow Entertainment</developer>
+    <publisher>SEGA</publisher>
+    <genre>Shooter</genre>
+    <image>./hotd2/screenshot.png</image>
+  </game>
+</gameList>
