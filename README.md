@@ -122,6 +122,12 @@ Want to help? Read the [contributing guide](https://github.com/ROARPTHEGREAT/.gi
   <tr>
     <td align="center" width="25%"><a href="https://github.com/ROARPTHEGREAT/galaxyonfire-portmaster"><img src="https://raw.githubusercontent.com/TheWWWorm/galaxian/61cabf492fb54c1655cbba8ab10a94c80fc6fc0b/docs/branding/icon.png" alt="" height="56"><br><sub><b>Galaxy on Fire</b></sub></a></td>
     <td align="center" width="25%"><a href="https://github.com/ROARPTHEGREAT/spacegrunts2-portmaster"><img src="https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/30/c8/c8/30c8c883-0025-c6aa-c382-020ff0be6798/AppIcon-1x_U007emarketing-0-11-0-85-220-0.png/256x256bb.jpg" alt="" height="56"><br><sub><b>Space Grunts 2</b></sub></a></td>
+    <td align="center" width="25%"><a href="https://github.com/ROARPTHEGREAT/dxball-portmaster"><img src="https://raw.githubusercontent.com/ROARPTHEGREAT/dxball-portmaster/main/port/dxball/cover.png" alt="" height="56"><br><sub><b>DX-Ball</b></sub></a></td>
+    <td align="center" width="25%"><a href="https://github.com/ROARPTHEGREAT/virtuacop-portmaster"><img src="https://raw.githubusercontent.com/ROARPTHEGREAT/virtuacop-portmaster/main/port/virtuacop/cover.png" alt="" height="56"><br><sub><b>Virtua Cop</b></sub></a></td>
+  </tr>
+  <tr>
+    <td align="center" width="25%"><a href="https://github.com/ROARPTHEGREAT/virtuacop2-portmaster"><img src="https://raw.githubusercontent.com/ROARPTHEGREAT/virtuacop2-portmaster/main/port/virtuacop2/cover.png" alt="" height="56"><br><sub><b>Virtua Cop 2</b></sub></a></td>
+    <td align="center" width="25%"><a href="https://github.com/ROARPTHEGREAT/hotd-portmaster"><img src="https://raw.githubusercontent.com/ROARPTHEGREAT/hotd-portmaster/main/port/hotd/cover.png" alt="" height="56"><br><sub><b>The House of the Dead</b></sub></a></td>
   </tr>
 </table>
 
